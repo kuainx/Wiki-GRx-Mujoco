@@ -144,7 +144,7 @@ def _walk_section(walk: Mapping[str, Any]) -> list[str]:
             ("步态周期 (s)", _stat(gait.get("period_s"))),
             ("周期误差 (s)", _stat(gait.get("period_error_s"))),
             ("目标周期 (s)", _stat(gait.get("target_period_s"))),
-            ("触地事件数 (次)", _stat(gait.get("n_onsets"))),
+            ("完成周期数 (次)", _stat(gait.get("n_cycles"))),
         ],
         ("指标", "均值 ± 标准差（n 次试验）"),
     )
@@ -162,11 +162,11 @@ def _walk_section(walk: Mapping[str, Any]) -> list[str]:
         ("指标", "均值 ± 标准差（n 次试验）"),
     )
     lines.append("")
-    if "fall_time" in walk:
-        fall = _scalar(walk["fall_time"])
-        lines.append(
-            "- 跌倒：" + ("未检测到跌倒" if fall is None else f"{float(fall):.2f} s")
-        )
+    if "fall" in walk:
+        fall = walk.get("fall") or {}
+        text = "未检测到跌倒" if not fall else (
+            f"{float(fall.get('t', 0.0)):.2f} s（{fall.get('reason', '')}）")
+        lines.append("- 标称试验跌倒：" + text)
         lines.append("")
     invalid = walk.get("invalid_trials") or []
     if invalid:

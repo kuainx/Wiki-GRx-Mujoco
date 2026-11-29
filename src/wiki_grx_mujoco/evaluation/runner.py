@@ -1,530 +1,571 @@
-"""场景执行、阶梯搜索与跨试验汇总（设计 §5.1、§6）。
+"""把工况跑成 Recording，再把 Recording 汇总成指标。
 
-run_* 只负责“跑出一段时序/一组阶梯”，指标计算留在 metrics；阶梯结果与
-跨试验聚合在这里组合，报告由后续 report.py 消费。
+runner 只做三件事：建 env、驱动 Episode、调用 analysis；不做指标数学，
+也不做时间插值。
 """
 
-from dataclasses import asdict
+from __future__ import annotations
+
 from pathlib import Path
 
 import mujoco
 import numpy as np
 
 from ..env import N1Env
-from . import metrics
-from .constants import STEADY_SKIP_S, TARGET_GAIT_PERIOD_S
-from .recorder import Recorder, save_npz
-from .scenarios import DEFAULT_SUITE
+from . import analysis
+from .constants import CONTROL_HZ, FALL_ROLL_PITCH_DEG, FALL_Z_M
+from .episode import Episode
+from .policy_adapter import PolicyAdapter
+from .recording import Recording, Window
+from .scenarios import (
+    LatencySpec,
+    PayloadSpec,
+    PushSpec,
+    Suite,
+    WalkSpec,
+    default_suite,
+    strides,
+)
 
-SCHEMA_VERSION = "1.0"
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
-# ---------------------------------------------------------------- 基础辅助
-
-
-def _as_config(cfg):
-    """测试/CLI 可传 N1Config 类本身（未实例化）。"""
-    return cfg() if isinstance(cfg, type) else cfg
-
-
-def _model_path(cfg, robot="N1"):
-    """R1：配置里显式给路径就用它，否则回落到 robots/<robot>/mjcf/scene.xml。"""
-    configured = getattr(cfg.sim, "model_path", None)
-    if configured:
-        return str(Path(configured))
-    return str(_REPO_ROOT / "robots" / robot / "mjcf" / "scene.xml")
+SCHEMA_VERSION = "2.0"
+WALK_CMD_SI = (0.6, 0.0, 0.0)
 
 
-def _control_dt(cfg):
-    return float(cfg.sim.dt) * float(cfg.sim.decimation)
+# ------------------------------------------------------------------ 基础设施
 
 
-def _n_steps(cfg, seconds):
-    return max(0, int(round(float(seconds) / _control_dt(cfg))))
+def _steps(seconds: float) -> int:
+    return max(1, int(round(seconds * CONTROL_HZ)))
 
 
-def _drive(env, rec, policy_fn, cmd, seconds, delay_steps=0):
-    """固定指令闭环跑 seconds 秒，每控制步记录一次。"""
-    env.set_command(*cmd)
-    for _ in range(_n_steps(env.cfg, seconds)):
-        obs = env.observe()
-        action = np.asarray(policy_fn(obs), dtype=float).reshape(-1)
-        expected = int(env.cfg.observation.num_actions)
-        if action.shape != (expected,):
-            raise ValueError(
-                f"policy_fn must return shape ({expected},) on every call, "
-                f"got {action.shape}")
-        if not np.all(np.isfinite(action)):
-            raise ValueError("policy_fn returned non-finite action values")
-        env.step(action, delay_steps=delay_steps)
-        rec.capture(action, cmd)
-
-
-def _quat_mul_wxyz(a, b):
-    aw, ax, ay, az = a
-    bw, bx, by, bz = b
-    return np.array([
-        aw * bw - ax * bx - ay * by - az * bz,
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-    ])
-
-
-def perturb_initial_state(env, rng, push_jitter_s=0.1):
-    """按设计 §5.1 扰动初值（基座 xy/z/偏航、关节位置、速度）。
-
-    push 场景的脉冲起跳抖动存入 env.push_jitter_s，由 run_push 读取。
-    """
+def _perturb_initial_state(env: N1Env, rng: np.random.Generator) -> None:
+    """非标称试验：小幅扰动初始状态，2 s 热身内收敛（设计 §5.1）。"""
     data = env.data
-    qpos = data.qpos
-    qpos[0:2] += rng.uniform(-0.02, 0.02, 2)
-    qpos[2] += rng.uniform(-0.01, 0.01)
-
-    half_yaw = np.radians(rng.uniform(-2.0, 2.0)) / 2.0
-    yaw_quat = np.array([np.cos(half_yaw), 0.0, 0.0, np.sin(half_yaw)])
-    qpos[3:7] = _quat_mul_wxyz(yaw_quat, qpos[3:7])
-
-    qpos[7:] += rng.normal(0.0, 0.02, qpos.size - 7)
-    for joint_id in range(env.model.njnt):
-        if env.model.jnt_type[joint_id] != mujoco.mjtJoint.mjJNT_HINGE:
-            continue
-        if not env.model.jnt_limited[joint_id]:
-            continue
-        address = env.model.jnt_qposadr[joint_id]
-        low, high = env.model.jnt_range[joint_id]
-        qpos[address] = np.clip(qpos[address], low, high)
-
-    data.qvel[:] += rng.normal(0.0, 0.05, data.qvel.size)
-    env.push_jitter_s = float(rng.uniform(-push_jitter_s, push_jitter_s))
-    mujoco.mj_forward(env.model, env.data)
+    data.qpos[0:2] += rng.uniform(-0.02, 0.02, size=2)
+    data.qpos[2] += rng.uniform(-0.01, 0.01)
+    yaw_noise = rng.uniform(-2.0, 2.0) * np.pi / 180.0
+    half = yaw_noise / 2.0
+    data.qpos[3:7] = np.array(
+        [np.cos(half), 0.0, 0.0, np.sin(half)], dtype=float)
+    data.qpos[7:] += rng.normal(0.0, 0.02, size=data.qpos[7:].shape)
+    data.qvel[:] = rng.normal(0.0, 0.05, size=data.qvel.shape)
+    mujoco.mj_forward(env.model, data)
 
 
-def _new_rng(seed, trial, level=0):
-    return np.random.default_rng(int(seed) + int(trial) * 1000 + int(level))
+def _model_path(robot_cfg) -> str:
+    """配置里显式给路径就用它，否则回落到本仓库 robots/N1/mjcf/scene.xml。"""
+    configured = getattr(robot_cfg.sim, "model_path", None)
+    if configured:
+        return str(configured)
+    import wiki_grx_mujoco
+
+    repo = Path(wiki_grx_mujoco.__file__).resolve().parents[2]
+    return str(repo / "robots" / "N1" / "mjcf" / "scene.xml")
 
 
-def _prepare(env, trial, seed, level=0):
+def _new_env(robot_cfg, payload_kg: float = 0.0) -> N1Env:
+    return N1Env(robot_cfg, _model_path(robot_cfg), payload_kg=payload_kg)
+
+
+def _recording(robot_cfg, policy_module, payload_kg: float, delay_steps: int, rng,
+               perturb: bool) -> tuple[N1Env, Episode]:
+    env = _new_env(robot_cfg, payload_kg)
     env.reset()
-    if trial > 0:
-        perturb_initial_state(env, _new_rng(seed, trial, level))
+    if perturb:
+        _perturb_initial_state(env, rng)
+    adapter = PolicyAdapter(
+        module=policy_module,
+        num_stack_obs=robot_cfg.env.num_stack_obs,
+        num_actions=robot_cfg.env.num_actions,
+        delay_steps=delay_steps,
+    )
+    return env, Episode(env, adapter)
 
 
-# ---------------------------------------------------------------- walk
+def _warmup(episode: Episode, seconds: float) -> bool:
+    """零指令热身；返回是否已经倒下。"""
+    episode.mark("warmup.start")
+    episode.set_command(0.0, 0.0, 0.0)
+    fallen = _run_chunked(episode, _steps(seconds))
+    episode.mark("warmup.end")
+    return fallen
 
 
-def _walk_response_delta_vx(rec, spec):
-    """指标 1.0：cmd=1.0 段平均 vx 减零指令热身平均 vx。"""
-    t = np.asarray(rec.t, dtype=float)
-    vx = metrics.body_velocity(rec)[:, 0]
-    warm = t < spec.warmup_s
-    indices = [i for i, segment in enumerate(spec.segments) if segment[0] == 1.0]
-    windows = rec.events.get("windows", [])
-    if not warm.any() or not indices or indices[0] >= len(windows):
-        return None
-    start, end = windows[indices[0]]
-    segment_mask = (t >= start) & (t < end)
-    if not segment_mask.any():
-        return None
-    return float(vx[segment_mask].mean() - vx[warm].mean())
+def _fallen_now(env: N1Env) -> bool:
+    """与 analysis.detect_fall 同一阈值，用于中途提前停跑。"""
+    roll, pitch, _ = analysis.attitude_deg(env.quat)
+    return bool(
+        abs(roll) > FALL_ROLL_PITCH_DEG
+        or abs(pitch) > FALL_ROLL_PITCH_DEG
+        or float(env.data.qpos[2]) < FALL_Z_M
+    )
 
 
-def run_walk(env, spec, policy_fn, trial, target_gait_period_s=TARGET_GAIT_PERIOD_S,
-             seed=0):
-    """walk 场景一次试验：2 s 零指令热身 + 各指令段；返回含窗口的 Record。"""
-    _prepare(env, trial, seed)
-    rec = Recorder(env)
-    _drive(env, rec, policy_fn, (0.0, 0.0, 0.0), spec.warmup_s)
+def _run_chunked(episode: Episode, n_steps: int, chunk: int = 10) -> bool:
+    """分段跑，倒下即停；返回是否倒下。"""
+    remaining = n_steps
+    while remaining > 0:
+        episode.run_steps(min(remaining, chunk))
+        remaining -= chunk
+        if _fallen_now(episode.env):
+            return True
+    return False
 
+
+def _mean_vx(rec: Recording, window: Window) -> float | None:
+    velocity = analysis.body_velocity(rec)
+    rows = velocity[window.start:window.end]
+    return float(rows[:, 0].mean()) if len(rows) else None
+
+
+def _save_raw(out_dir: Path, name: str, trial: int, rec: Recording) -> str:
+    target = out_dir / "raw" / f"{name}_trial{trial}.npz"
+    return rec.save_npz(target)
+
+
+def _window(rec: Recording, start_marker: str, end_marker: str) -> Window:
+    start = rec.marker(start_marker)["step"]
+    end = rec.marker(end_marker)["step"]
+    return Window(start, end)
+
+
+# ------------------------------------------------------------------ walk
+
+
+def run_walk(robot_cfg, policy_module, spec: WalkSpec, trial: int, seed: int,
+             out_dir: Path, perturb: bool = True) -> tuple[Recording, dict]:
+    rng = np.random.default_rng(seed)
+    _, episode = _recording(robot_cfg, policy_module, 0.0, 0, rng, perturb)
+    fallen = _warmup(episode, spec.warmup_s)
     windows = []
-    for vx, vy, wz, duration_s in spec.segments:
-        start = float(env.data.time)
-        _drive(env, rec, policy_fn, (vx, vy, wz), duration_s)
-        windows.append((start, float(env.data.time)))
-
-    rec.events.update({
-        "scenario": "walk",
-        "trial": int(trial),
-        "warmup_s": spec.warmup_s,
-        "windows": windows,
-        "target_gait_period_s": float(target_gait_period_s),
-    })
-    return rec.finish()
-
-
-# ---------------------------------------------------------------- push
-
-
-def _direction_vector(name, yaw):
-    base = {"+x": (1.0, 0.0, 0.0), "-x": (-1.0, 0.0, 0.0),
-            "+y": (0.0, 1.0, 0.0)}[name]
-    cos_yaw, sin_yaw = np.cos(yaw), np.sin(yaw)
-    return np.array([
-        cos_yaw * base[0] - sin_yaw * base[1],
-        sin_yaw * base[0] + cos_yaw * base[1],
-        0.0,
-    ])
-
-
-def run_push(env, spec, policy_fn, trial, seed=0):
-    """方向 × 力幅阶梯；每个方向首次失败即停止继续加力。"""
-    directions = {}
-    records = {}
-
-    for direction in spec.directions:
-        levels = []
-        for force_n in spec.forces:
-            _prepare(env, trial, seed, level=int(force_n))
-            rec = Recorder(env)
-            _drive(env, rec, policy_fn, (0.0, 0.0, 0.0), spec.warmup_s)
-
-            jitter = getattr(env, "push_jitter_s", 0.0) if trial > 0 else 0.0
-            _drive(env, rec, policy_fn, (0.5, 0.0, 0.0),
-                   max(0.1, spec.pulse_at_s - spec.warmup_s + jitter))
-
-            yaw = float(metrics.attitude_deg(env.quat)[2])
-            env.apply_push(_direction_vector(direction, np.radians(yaw)) * force_n,
-                           duration_s=spec.pulse_s)
-            pulse_start = float(env.data.time)
-            remaining = max(0.1, spec.horizon_s - pulse_start)
-            _drive(env, rec, policy_fn, (0.5, 0.0, 0.0), remaining)
-
-            record = rec.finish()
-            fall_time = metrics.detect_fall(record)
-            recovery = metrics.robustness(
-                record, (pulse_start, pulse_start + spec.pulse_s), fall_time)
-            levels.append({
-                "force_n": float(force_n),
-                "valid": fall_time is None,
-                "fall_time": fall_time,
-                "recovery_s": recovery["recovery_s"],
-                "peak_roll_deg": recovery["peak_roll_deg"],
-                "peak_pitch_deg": recovery["peak_pitch_deg"],
-            })
-            records[f"{direction}_{int(force_n)}N"] = record
-            if fall_time is not None:
-                break
-
-        passed = [level["force_n"] for level in levels if level["valid"]]
-        directions[direction] = {
-            "max_pass_n": max(passed, default=None),
-            "capped": len(levels) == len(spec.forces)
-            and all(level["valid"] for level in levels),
-            "levels": levels,
-        }
-
-    return {"directions": directions, "records": records}
-
-
-# ---------------------------------------------------------------- payload
-
-
-def run_payload(cfg, spec, policy_fn, trial, model_path, seed=0):
-    """每个配重独立编译模型（N1Env(payload_kg=m)），跑热身 + 行走。"""
-    levels = []
-    records = {}
-
-    for mass in spec.masses:
-        env = N1Env(cfg, model_path, payload_kg=mass)
-        _prepare(env, trial, seed, level=int(mass))
-        rec = Recorder(env)
-        _drive(env, rec, policy_fn, (0.0, 0.0, 0.0), spec.warmup_s)
-        _drive(env, rec, policy_fn, (0.5, 0.0, 0.0), spec.walk_s)
-
-        record = rec.finish()
-        fall_time = metrics.detect_fall(record)
-        windows = [(spec.warmup_s, spec.warmup_s + spec.walk_s)]
-        stability = metrics.stability(record, windows) if fall_time is None else None
-        levels.append({
-            "kg": float(mass),
-            "valid": fall_time is None,
-            "fall_time": fall_time,
-            "roll_deg": None if stability is None else stability["roll_deg"],
-            "pitch_deg": None if stability is None else stability["pitch_deg"],
-        })
-        records[f"{mass}kg"] = record
-
-    return {"levels": levels, "records": records}
-
-
-# ---------------------------------------------------------------- latency
-
-
-def run_latency(env, spec, policy_fn, trial, seed=0):
-    """延迟阶梯：首个失败前的一级为最大容忍值（设计 §6）。"""
-    levels = []
-    records = {}
-    window = (spec.walk_s - 5.0, spec.walk_s)
-
-    for steps in spec.delays:
-        _prepare(env, trial, seed, level=int(steps))
-        rec = Recorder(env)
-        _drive(env, rec, policy_fn, (0.5, 0.0, 0.0), spec.walk_s,
-               delay_steps=int(steps))
-
-        record = rec.finish()
-        fall_time = metrics.detect_fall(record)
-        # R3：窗口就是末 5 s，skip_s=0，不再额外跳 2 s。
-        tracking_out = metrics.tracking(record, [window], skip_s=0.0)
-        vx_stats = tracking_out.get("vx") or {}
-        vx_mae = vx_stats.get("mae")
-        valid = fall_time is None and vx_mae is not None \
-            and vx_mae < spec.vx_mae_max
-        levels.append({
-            "steps": int(steps),
-            "valid": bool(valid),
-            "fall_time": fall_time,
-            "vx_mae": vx_mae,
-        })
-        records[f"{int(steps)}steps"] = record
-        if not valid:
+    offset = 0.0
+    for index, (n_steps, vx, vy, wz) in enumerate(strides(spec)):
+        start_name, end_name = f"seg{index}.start", f"seg{index}.end"
+        episode.mark(start_name, {"vx": vx, "vy": vy, "wz": wz, "t": offset})
+        episode.set_command(vx, vy, wz)
+        fallen = _run_chunked(episode, n_steps)
+        episode.mark(end_name, {"t": offset + n_steps / CONTROL_HZ})
+        windows.append((start_name, end_name))
+        offset += n_steps / CONTROL_HZ
+        if fallen:
             break
+    rec = episode.finish()
+    rec.save_npz(out_dir / "raw" / f"walk_trial{trial}.npz")
 
-    return {"levels": levels, "records": records}
-
-
-# ---------------------------------------------------------------- 聚合
-
-
-def _is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _merge_values(values):
-    values = list(values)
-    if all(value is None for value in values):
-        return None
-    if all(isinstance(value, bool) for value in values):
-        return all(values)
-    if all(_is_number(value) for value in values):
-        out = metrics.aggregate(values)
-        out["trials"] = [float(value) for value in values]
-        return out
-    if all(isinstance(value, dict) for value in values):
-        return aggregate_trials(values)
-    if all(value == values[0] for value in values):
-        return values[0]
-    return values
-
-
-def aggregate_trials(trial_dicts):
-    """逐 trial 标量/嵌套 dict 聚合成 {mean,std,min,max,n,trials}。
-
-    嵌套 dict 节点额外带 n（试验数），叶子标量聚合自带 n 与 trials。
-    """
-    trial_dicts = [item for item in trial_dicts if item is not None]
-    if not trial_dicts:
-        return {"n": 0}
-
-    keys = []
-    for item in trial_dicts:
-        for key in item:
-            if key not in keys:
-                keys.append(key)
-
-    out = {key: _merge_values([item.get(key) for item in trial_dicts])
-           for key in keys}
-    out["n"] = len(trial_dicts)
-    return out
-
-
-def _ladder_across_trials(per_trial, pass_key, worst_key, capped_key="capped"):
-    """阶梯类：max_pass 给聚合，worst 取最差 trial（设计 §5.1）。"""
-    passes = [item[pass_key] for item in per_trial
-              if item is not None and item.get(pass_key) is not None]
-    worst = [item[worst_key] if item.get(worst_key) is not None else 0.0
-             for item in per_trial if item is not None]
-    return {
-        pass_key: metrics.aggregate(passes),
-        # 首级就失败的 trial 记 0，不能从“最差值”里消失。
-        worst_key: min(worst) if worst else None,
-        capped_key: bool(per_trial) and all(
-            item.get(capped_key) for item in per_trial if item is not None),
-        "n": len(per_trial),
-        "trials": per_trial,
-    }
-
-
-# ---------------------------------------------------------------- 入口
-
-
-def _validate_policy(env, policy_fn):
-    """R2：第一个场景开跑前，用真实观测校验形状与有限值。"""
-    action = np.asarray(policy_fn(env.observe()), dtype=float)
-    expected = int(env.cfg.observation.num_actions)
-    if action.shape != (expected,):
-        raise ValueError(
-            f"policy_fn must return shape ({expected},), got {action.shape}")
-    if not np.all(np.isfinite(action)):
-        raise ValueError("policy_fn returned non-finite action values")
-
-
-def _walk_trial_metrics(rec, spec, target_gait_period_s):
-    windows = rec.events.get("windows", [])
-    tracking = metrics.tracking(rec, windows)
-    tracking["response_delta_vx"] = _walk_response_delta_vx(rec, spec)
-    fall_time = metrics.detect_fall(rec)
-    return {
+    ranges = [_window(rec, start, end) for start, end in windows]
+    fall = analysis.detect_fall(rec)
+    tracking = analysis.tracking(rec, ranges)
+    warm_window = _window(rec, "warmup.start", "warmup.end")
+    tail = Window(max(warm_window.start, warm_window.end - _steps(2.0)),
+                  warm_window.end)
+    response = max(range(len(ranges)), key=lambda i: strides(spec)[i][1]) \
+        if len(ranges) > 1 else 0
+    warm_vx, first_vx = _mean_vx(rec, tail), _mean_vx(rec, ranges[response])
+    if warm_vx is not None and first_vx is not None:
+        tracking["response_delta_vx"] = first_vx - warm_vx
+    return rec, {
+        "valid": fall is None,
+        "fall": fall,
         "tracking": tracking,
-        "stability": metrics.stability(rec, windows),
-        "gait": metrics.gait(rec, target_gait_period_s),
-        "economy": metrics.economy(rec, windows),
-        "fall_time": fall_time,
-        "valid": fall_time is None,
+        "stability": analysis.stability(rec, ranges),
+        "gait": analysis.gait(rec, spec.target_gait_period_s),
+        "economy": analysis.economy(rec, ranges),
     }
 
 
-def _save(out_dir, scenario, suffix, trial, record):
-    name = f"{scenario}__{suffix}__t{trial}.npz" if suffix else \
-        f"{scenario}__t{trial}.npz"
-    save_npz(record, str(Path(out_dir) / "raw" / name))
+# ------------------------------------------------------------------ push
 
 
-def evaluate(cfg, policy_fn, out_dir, suite=("walk", "push", "payload", "latency"),
-             trials=1, seed=0, specs=DEFAULT_SUITE,
-             target_gait_period_s=TARGET_GAIT_PERIOD_S, robot="N1"):
-    """跑指定场景套件，返回含 schema_version / scenarios / metrics 的 dict。"""
-    cfg = _as_config(cfg)
-    model_path = _model_path(cfg, robot)
-    suite = tuple(suite)
-    unknown = [name for name in suite if name not in specs]
-    if unknown:
-        raise ValueError(f"unknown scenario(s): {unknown}")
-    if trials < 1:
-        raise ValueError("trials must be >= 1")
-
-    out_dir = Path(out_dir)
-    (out_dir / "raw").mkdir(parents=True, exist_ok=True)
-
-    # 策略校验与实际执行共用同一个 env，避免重复编译模型。
-    env = N1Env(cfg, model_path)
-    _validate_policy(env, policy_fn)
-
-    metrics_out = {}
-    scenario_out = {name: asdict(specs[name]) for name in suite}
-
-    if "walk" in suite:
-        spec = specs["walk"]
-        per_trial = []
-        for trial in range(trials):
-            record = run_walk(env, spec, policy_fn, trial,
-                              target_gait_period_s=target_gait_period_s,
-                              seed=seed)
-            _save(out_dir, "walk", "", trial, record)
-            per_trial.append(_walk_trial_metrics(record, spec,
-                                                 target_gait_period_s))
-        valid = [item for item in per_trial if item.get("valid")]
-        invalid = [index for index, item in enumerate(per_trial)
-                   if not item.get("valid")]
-        if not valid:
-            metrics_out["walk"] = {
-                "status": "invalid", "n": 0,
-                "invalid_trials": invalid, "trials": per_trial,
-            }
-        else:
-            # 跌倒 trial 的跟踪/稳定/步态数值没有意义，只进 trials 明细。
-            summary = aggregate_trials(valid)
-            summary["invalid_trials"] = invalid
-            summary["trials"] = per_trial
-            metrics_out["walk"] = summary
-
-    if "push" in suite:
-        spec = specs["push"]
-        results = []
-        for trial in range(trials):
-            result = run_push(env, spec, policy_fn, trial, seed=seed)
-            for label, record in result["records"].items():
-                _save(out_dir, "push", label, trial, record)
-            results.append(result)
-
-        names = list(results[0]["directions"]) if results else []
-        directions = {}
-        for name in names:
-            passes = [item["directions"][name]["max_pass_n"]
-                      for item in results
-                      if item["directions"][name]["max_pass_n"] is not None]
-            failed_trials = sum(
-                1 for item in results
-                if item["directions"][name]["max_pass_n"] is None)
-            # 首级就倒的 trial 记 0，最差值不能被掩掉。
-            worst = [item["directions"][name]["max_pass_n"]
-                     if item["directions"][name]["max_pass_n"] is not None
-                     else 0.0 for item in results]
-            best_levels = []
-            for item in results:
-                levels = [level for level in item["directions"][name]["levels"]
-                          if level["valid"]]
-                if levels:
-                    best_levels.append(max(levels, key=lambda level: level["force_n"]))
-            directions[name] = {
-                "max_pass_n": metrics.aggregate(passes),
-                "worst_pass_n": min(worst) if worst else None,
-                "failed_trials": failed_trials,
-                "capped": all(item["directions"][name]["capped"]
-                              for item in results),
-                # 设计 §5.2/§5.3：恢复时间与最大姿态偏移按最大通过级汇总。
-                "recovery_s": metrics.aggregate(
-                    [level["recovery_s"] for level in best_levels
-                     if level["recovery_s"] is not None]),
-                "peak_roll_deg": metrics.aggregate(
-                    [level["peak_roll_deg"] for level in best_levels]),
-                "peak_pitch_deg": metrics.aggregate(
-                    [level["peak_pitch_deg"] for level in best_levels]),
-            }
-        metrics_out["push"] = {
-            "directions": directions,
-            "n": len(results),
-            "trials": [item["directions"] for item in results],
+def run_push(robot_cfg, policy_module, spec: PushSpec, trial: int, seed: int,
+             out_dir: Path, perturb: bool = True) -> tuple[Recording, dict]:
+    rng = np.random.default_rng(seed)
+    env, episode = _recording(robot_cfg, policy_module, 0.0, 0, rng, perturb)
+    fallen = _warmup(episode, spec.warmup_s)
+    episode.set_command(*WALK_CMD_SI)
+    episode.mark("walk.start")
+    walk_steps = max(0, _steps(spec.pulse_at_s - spec.warmup_s))
+    if walk_steps:
+        fallen = _run_chunked(episode, walk_steps)
+    if fallen:
+        episode.mark("pulse.start")
+        episode.mark("pulse.end")
+        episode.run_steps(_steps(spec.horizon_s - spec.pulse_at_s))
+        rec = episode.finish()
+        rec.save_npz(out_dir / "raw" /
+                     f"push_{spec.direction}_{int(spec.force_n)}N_trial{trial}.npz")
+        return rec, {
+            "valid": False,
+            "status": "fell_before_pulse",
+            "force_n": spec.force_n,
+            "direction": spec.direction,
+            "fall": analysis.detect_fall(rec),
+            "peak_roll_deg": None,
+            "peak_pitch_deg": None,
+            "recovery_s": None,
         }
+    episode.mark("pulse.start")
+    env.push_for(spec.vector(), n_steps=spec.pulse_steps())
+    episode.run_steps(spec.pulse_steps())
+    episode.mark("pulse.end")
+    elapsed = spec.warmup_s + walk_steps / CONTROL_HZ + spec.pulse_steps() / CONTROL_HZ
+    remaining = max(0, _steps(spec.horizon_s - elapsed))
+    episode.run_steps(remaining)
+    rec = episode.finish()
+    rec.save_npz(out_dir / "raw" / f"push_{spec.direction}_{int(spec.force_n)}N_trial{trial}.npz")
 
-    if "payload" in suite:
-        spec = specs["payload"]
-        per_trial, level_trials = [], []
-        for trial in range(trials):
-            result = run_payload(cfg, spec, policy_fn, trial, model_path,
-                                 seed=seed)
-            for label, record in result["records"].items():
-                _save(out_dir, "payload", label, trial, record)
-            per_trial.append(metrics.payload_result(result["levels"]))
-            level_trials.append(result["levels"])
-        summary = _ladder_across_trials(
-            per_trial, "max_pass_kg", "worst_pass_kg")
-        summary["stability_at_max"] = aggregate_trials(
-            [item["stability_at_max"] for item in per_trial])
-        summary["levels"] = level_trials
-        summary["n_levels"] = len(spec.masses)
-        metrics_out["payload"] = summary
+    pulse = _window(rec, "pulse.start", "pulse.end")
+    fall = analysis.detect_fall(rec)
+    result = analysis.robustness(rec, pulse, fall)
+    result["valid"] = fall is None and result["status"] == "ok"
+    result["force_n"] = spec.force_n
+    result["direction"] = spec.direction
+    return rec, result
 
-    if "latency" in suite:
-        spec = specs["latency"]
-        per_trial, level_trials = [], []
+
+# ------------------------------------------------------------------ payload
+
+
+def run_payload(robot_cfg, policy_module, spec: PayloadSpec, trial: int, seed: int,
+                out_dir: Path, perturb: bool = True) -> tuple[Recording, dict]:
+    rng = np.random.default_rng(seed)
+    _, episode = _recording(robot_cfg, policy_module, spec.mass_kg, 0, rng, perturb)
+    fallen = _warmup(episode, spec.warmup_s)
+    episode.mark("walk.start")
+    episode.set_command(*WALK_CMD_SI)
+    if fallen or _run_chunked(episode, _steps(spec.walk_s)):
+        episode.mark("walk.end")
+    rec = episode.finish()
+    rec.save_npz(out_dir / "raw" / f"payload_{int(spec.mass_kg)}kg_trial{trial}.npz")
+
+    fall = analysis.detect_fall(rec)
+    stability = analysis.stability(rec, [_window(rec, "walk.start", "walk.end")]) \
+        if fall is None else None
+    return rec, {
+        "kg": spec.mass_kg,
+        "valid": fall is None,
+        "status": "ok" if fall is None else "fell",
+        "fall": fall,
+        "roll_deg": None if stability is None else stability.get("roll_deg"),
+        "pitch_deg": None if stability is None else stability.get("pitch_deg"),
+    }
+
+
+# ------------------------------------------------------------------ latency
+
+
+def run_latency(robot_cfg, policy_module, spec: LatencySpec, trial: int, seed: int,
+                out_dir: Path, perturb: bool = True) -> tuple[Recording, dict]:
+    rng = np.random.default_rng(seed)
+    _, episode = _recording(robot_cfg, policy_module, 0.0, spec.delay_steps, rng, perturb)
+    fallen = _warmup(episode, 2.0)
+    episode.set_command(*WALK_CMD_SI)
+    if not fallen:
+        fallen = _run_chunked(episode, _steps(spec.walk_s - 5.0))
+    episode.mark("measure.start")
+    if not fallen:
+        fallen = _run_chunked(episode, _steps(5.0))
+    episode.mark("measure.end")
+    rec = episode.finish()
+    rec.save_npz(out_dir / "raw" / f"latency_{spec.delay_steps}step_trial{trial}.npz")
+
+    window = _window(rec, "measure.start", "measure.end")
+    fall = analysis.detect_fall(rec)
+    tracking = analysis.tracking(rec, [window], skip_s=0.0)
+    vx_mae = None if tracking["status"] != "ok" else tracking["vx"]["mae"]
+    return rec, {
+        "steps": spec.delay_steps,
+        "ms": spec.delay_ms,
+        "valid": bool(fall is None and vx_mae is not None
+                      and vx_mae <= spec.vx_mae_max),
+        "fall": fall,
+        "vx_mae": vx_mae,
+    }
+
+
+# ------------------------------------------------------------------ 汇总
+
+
+def _ladder(levels, trials: int) -> dict:
+    """levels: 每 trial 一个升序列表，元素含 valid 与 key。"""
+    def max_pass(rows, key):
+        passed = [row[key] for row in rows if row.get("valid")]
+        return max(passed) if passed else None
+
+    per_trial = [max_pass(rows, "kg" if "kg" in rows[0] else "steps")
+                 for rows in levels]
+    with_pass = [value for value in per_trial if value is not None]
+    failed = sum(1 for value in per_trial if value is None)
+    worst = 0 if failed else (min(with_pass) if with_pass else None)
+    return {
+        "per_trial": per_trial,
+        "max_pass": max(with_pass) if with_pass else None,
+        "worst_pass": worst,
+        "failed_trials": failed,
+        "capped": failed == 0 and all(
+            all(row.get("valid") for row in rows) for rows in levels),
+        "n_trials": trials,
+        "n_levels": len(levels[0]) if levels else 0,
+    }
+
+
+def _aggregate_valid(values) -> dict:
+    return analysis.aggregate([value for value in values if value is not None])
+
+
+def aggregate_walk(runs: list[dict]) -> dict:
+    valid = [run for run in runs if run["valid"]]
+    with_metrics = [run for run in valid if run["tracking"]["status"] == "ok"]
+    if not with_metrics:
+        return {
+            "status": "invalid",
+            "n": 0,
+            "fall": None,
+            "invalid_trials": list(range(len(runs))),
+            "tracking": {"status": "invalid"},
+            "stability": {"status": "invalid"},
+            "gait": {"status": "invalid"},
+            "economy": {"status": "invalid"},
+        }
+    valid = with_metrics
+
+    tracking = {}
+    for key in ("vx", "vy"):
+        tracking[key] = {
+            stat: _aggregate_valid([run["tracking"][key][stat] for run in valid])
+            for stat in ("mean", "mae", "rmse")
+        }
+    tracking["direction"] = {
+        key: _aggregate_valid([run["tracking"]["direction"][key] for run in valid])
+        for key in ("mae_deg", "peak_deg")
+    }
+    tracking["status"] = "ok"
+    deltas = [run["tracking"].get("response_delta_vx") for run in valid]
+    tracking["response_delta_vx"] = _aggregate_valid(deltas)
+
+    stability = {
+        part: {
+            key: _aggregate_valid([run["stability"][part][key] for run in valid])
+            for key in ("mean", "std")
+        }
+        for part in ("roll_deg", "pitch_deg")
+    }
+    stability["joint_vibration_rad_s2"] = _aggregate_valid(
+        [run["stability"]["joint_vibration_rad_s2"]["mean"] for run in valid])
+    stability["status"] = "ok"
+
+    settled = [run["gait"] for run in valid if run["gait"]["status"] == "ok"]
+    gait = {
+        "status": "ok" if settled else "insufficient_data",
+        "period_s": _aggregate_valid([run["period_s"] for run in settled]),
+        "period_error_s": _aggregate_valid([run["period_error_s"] for run in settled]),
+        "target_period_s": valid[0]["gait"]["target_period_s"],
+        "n_cycles": _aggregate_valid([run["n_cycles"] for run in settled]),
+        "reason": None if settled else valid[0]["gait"].get("reason"),
+    }
+
+    economy = {}
+    for key in ("power_mean_w", "energy_j", "tau_mean_nm", "tau_rms_nm"):
+        economy[key] = _aggregate_valid([run["economy"][key] for run in valid])
+    economy["status"] = "ok"
+
+    return {
+        "status": "ok",
+        "n": len(valid),
+        "invalid_trials": [index for index, run in enumerate(runs) if not run["valid"]],
+        "tracking": tracking,
+        "stability": stability,
+        "gait": gait,
+        "economy": economy,
+    }
+
+
+def aggregate_push(runs: list[dict], spec: PushSpec, trials: int) -> dict:
+    directions = []
+    for direction in sorted({run["direction"] for run in runs}):
+        rows = [run for run in runs if run["direction"] == direction]
+        levels = []
+        for force in sorted({run["force_n"] for run in rows}):
+            group = [run for run in rows if run["force_n"] == force]
+            levels.append({
+                "force_n": force,
+                "valid": all(not run["fall"] for run in group),
+                "fall": next((run["fall"] for run in group if run["fall"]), None),
+                "peak_roll_deg": _aggregate_valid([run["peak_roll_deg"] for run in group]),
+                "peak_pitch_deg": _aggregate_valid([run["peak_pitch_deg"] for run in group]),
+                "recovery_s": _aggregate_valid(
+                    [run["recovery_s"] for run in group if run["status"] == "ok"]),
+            })
+        passed = [level["force_n"] for level in levels if level["valid"]]
+        directions.append({
+            "direction": direction,
+            "levels": levels,
+            "max_pass_n": max(passed) if passed else None,
+            "capped": bool(levels) and all(level["valid"] for level in levels),
+        })
+    return {"status": "ok", "n": trials, "directions": directions}
+
+
+def aggregate_payload(runs: list[dict], trials: int) -> dict:
+    levels = []
+    per_trial: list[list[dict]] = [[] for _ in range(trials)]
+    for index, run in enumerate(runs):
+        per_trial[index % trials].append(run)
+    for mass in sorted({run["kg"] for run in runs}):
+        group = [run for run in runs if run["kg"] == mass]
+        levels.append({
+            "kg": mass,
+            "valid": all(run["valid"] for run in group),
+            "roll_deg": {
+                key: _aggregate_valid([run["roll_deg"][key] for run in group
+                                       if run["roll_deg"] is not None])
+                for key in ("mean", "std")
+            },
+            "pitch_deg": {
+                key: _aggregate_valid([run["pitch_deg"][key] for run in group
+                                       if run["pitch_deg"] is not None])
+                for key in ("mean", "std")
+            },
+        })
+    ladder = _ladder([rows for rows in per_trial if rows], trials)
+    passed = [level for level in levels if level["valid"]]
+    best = max(passed, key=lambda level: level["kg"]) if passed else None
+    return {
+        "status": "ok",
+        "levels": levels,
+        "max_pass_kg": max((level["kg"] for level in passed), default=None),
+        "worst_pass_kg": ladder["worst_pass"],
+        "failed_trials": ladder["failed_trials"],
+        "capped": ladder["capped"],
+        "stability_at_max": best,
+        "n_trials": trials,
+    }
+
+
+def aggregate_latency(runs: list[dict], trials: int) -> dict:
+    levels = []
+    per_trial: list[list[dict]] = [[] for _ in range(trials)]
+    for index, run in enumerate(runs):
+        per_trial[index % trials].append(run)
+    for step in sorted({run["steps"] for run in runs}):
+        group = [run for run in runs if run["steps"] == step]
+        levels.append({
+            "steps": step,
+            "ms": group[0]["ms"],
+            "valid": all(run["valid"] for run in group),
+            "vx_mae": _aggregate_valid([run["vx_mae"] for run in group]),
+        })
+    ladder = _ladder([rows for rows in per_trial if rows], trials)
+    return {
+        "status": "ok",
+        "levels": levels,
+        "max_pass_steps": ladder["max_pass"],
+        "max_pass_ms": None if ladder["max_pass"] is None
+        else ladder["max_pass"] * 1000.0 / CONTROL_HZ,
+        "worst_pass_steps": ladder["worst_pass"],
+        "failed_trials": ladder["failed_trials"],
+        "capped": ladder["capped"],
+        "n_trials": trials,
+    }
+
+
+# ------------------------------------------------------------------ 入口
+
+
+def evaluate(robot_cfg, policy_module, out_dir, suite: Suite | None = None, *,
+             names: tuple[str, ...] = ("walk", "push", "payload", "latency"),
+             trials: int = 1, seed: int = 0,
+             target_gait_period_s: float = 0.9, robot: str = "N1") -> dict:
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "raw").mkdir(parents=True, exist_ok=True)
+    suite = suite or default_suite(target_gait_period_s=target_gait_period_s)
+    metrics: dict = {}
+    scenarios: dict = {}
+
+    def run_trials(name, spec, runner):
+        runs = []
         for trial in range(trials):
-            result = run_latency(env, spec, policy_fn, trial, seed=seed)
-            for label, record in result["records"].items():
-                _save(out_dir, "latency", label, trial, record)
-            per_trial.append(metrics.latency_result(result["levels"]))
-            level_trials.append(result["levels"])
-        summary = _ladder_across_trials(
-            per_trial, "max_pass_steps", "worst_pass_steps")
-        summary["max_pass_ms"] = metrics.aggregate(
-            [item["max_pass_ms"] for item in per_trial
-             if item["max_pass_ms"] is not None])
-        summary["levels"] = level_trials
-        summary["n_levels"] = len(spec.delays)
-        metrics_out["latency"] = summary
+            rng_seed = seed + 1000 * trial
+            _, result = runner(robot_cfg, policy_module, spec, trial, rng_seed,
+                               out_dir, perturb=trial > 0)
+            runs.append(result)
+        return runs
+
+    if "walk" in names:
+        scenarios["walk"] = {
+            "warmup_s": suite.walk.warmup_s,
+            "segments": [list(segment) for segment in suite.walk.segments],
+            "skip_s": suite.walk.skip_s,
+            "target_gait_period_s": suite.walk.target_gait_period_s,
+        }
+        metrics["walk"] = aggregate_walk(
+            run_trials("walk", suite.walk, run_walk))
+
+    if "push" in names:
+        scenarios["push"] = {
+            "warmup_s": suite.push.warmup_s,
+            "pulse_at_s": suite.push.pulse_at_s,
+            "pulse_s": suite.push.pulse_s,
+            "horizon_s": suite.push.horizon_s,
+            "forces": sorted({spec.force_n for spec in suite.pushes}),
+            "directions": sorted({spec.direction for spec in suite.pushes}),
+        }
+        specs = []
+        for direction in sorted({spec.direction for spec in suite.pushes}):
+            specs.extend(
+                sorted((spec for spec in suite.pushes if spec.direction == direction),
+                       key=lambda spec: spec.force_n))
+        runs = []
+        for spec in specs:
+            runs.extend(run_trials("push", spec, run_push))
+        metrics["push"] = aggregate_push(runs, specs[0], trials)
+
+    if "payload" in names:
+        specs = sorted(suite.payloads, key=lambda spec: spec.mass_kg)
+        scenarios["payload"] = {
+            "warmup_s": specs[0].warmup_s,
+            "walk_s": specs[0].walk_s,
+            "masses": [spec.mass_kg for spec in specs],
+        }
+        runs = []
+        for spec in specs:
+            runs.extend(run_trials("payload", spec, run_payload))
+        metrics["payload"] = aggregate_payload(runs, trials)
+
+    if "latency" in names:
+        specs = sorted(suite.latencies, key=lambda spec: spec.delay_steps)
+        scenarios["latency"] = {
+            "walk_s": specs[0].walk_s,
+            "delays": [spec.delay_steps for spec in specs],
+            "vx_mae_max": specs[0].vx_mae_max,
+        }
+        runs = []
+        for spec in specs:
+            runs.extend(run_trials("latency", spec, run_latency))
+        metrics["latency"] = aggregate_latency(runs, trials)
+
+    metrics["sim_to_real"] = {
+        "status": "not_collected",
+        "reason": "需要实机同口径数据；本章只做 MuJoCo 评估",
+        "gap": None,
+    }
+    metrics["tuning_efficiency"] = {
+        "status": "not_collected",
+        "reason": "调参实验阶段单独采集；本章不复采",
+        "wall_clock_s": None,
+        "n_trials_to_target": None,
+    }
 
     return {
         "schema_version": SCHEMA_VERSION,
         "metadata": {
-            "model_path": model_path,
             "robot": robot,
-            "suite": list(suite),
-            "trials": int(trials),
-            "seed": int(seed),
-            "control_dt": _control_dt(cfg),
-            "target_gait_period_s": float(target_gait_period_s),
+            "suite": list(names),
+            "trials": trials,
+            "seed": seed,
+            "control_dt": 1.0 / CONTROL_HZ,
+            "target_gait_period_s": target_gait_period_s,
         },
-        "scenarios": scenario_out,
-        "metrics": metrics_out,
+        "scenarios": scenarios,
+        "metrics": metrics,
     }

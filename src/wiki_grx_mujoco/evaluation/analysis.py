@@ -365,7 +365,7 @@ def payload_result(levels):
     max_pass = None if best is None else best["kg"]
     return {
         "max_pass_kg": max_pass,
-        "worst_pass_kg": max_pass,
+        "worst_pass_kg": 0.0 if max_pass is None else max_pass,
         "capped": bool(levels) and all(level.get("valid") for level in levels),
         "stability_at_max": None if best is None else {
             "kg": best["kg"],
@@ -384,6 +384,6 @@ def latency_result(levels):
         "max_pass_steps": max_pass,
         "max_pass_ms": None if max_pass is None
         else max_pass * 1000.0 / CONTROL_HZ,
-        "worst_pass_steps": max_pass,
+        "worst_pass_steps": 0 if max_pass is None else max_pass,
         "capped": bool(levels) and all(level.get("valid") for level in levels),
     }

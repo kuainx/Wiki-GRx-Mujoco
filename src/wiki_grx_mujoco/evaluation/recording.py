@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -64,6 +65,13 @@ class Recording:
         except KeyError:
             raise AttributeError(name) from None
 
+    def marker(self, name: str) -> dict:
+        """按名字取标记；不存在抛 KeyError。"""
+        for marker in self.markers:
+            if marker["name"] == name:
+                return marker
+        raise KeyError(f"没有名为 {name!r} 的标记")
+
     def __len__(self) -> int:
         return self._n
 
@@ -76,6 +84,8 @@ class Recording:
         return self._columns["t"]
 
     def save_npz(self, path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
         arrays = {name: self._columns[name] for name in FIELDS}
         arrays["actuated_idx"] = self.actuated_idx
         arrays["markers"] = np.asarray(json.dumps(list(self.markers)))

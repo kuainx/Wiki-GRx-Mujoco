@@ -42,9 +42,9 @@ class TestRealPolicy(unittest.TestCase):
         out.mkdir()
         self.addCleanup(shutil.rmtree, out, ignore_errors=True)
 
-        doc = evaluate(N1Config, _policy_fn(), out, suite=["walk"], trials=1)
+        doc = evaluate(N1Config, _policy_fn(), out, names=("walk",), trials=1)
         walk = doc["metrics"]["walk"]
-        self.assertIsNone(walk["fall_time"], "真策略在 walk 场景不应跌倒")
+        self.assertIsNone(walk.get("fall"), "真策略在 walk 场景不应跌倒")
         self.assertGreater(
             walk["tracking"]["response_delta_vx"]["mean"], 0.5)
         period = walk["gait"]["period_s"]["mean"]

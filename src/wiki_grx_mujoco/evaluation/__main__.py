@@ -100,18 +100,6 @@ def _load_torchscript(path: Path):
     return module
 
 
-def _policy_callable(module):
-    import numpy as np
-    import torch
-
-    def policy_fn(obs):
-        with torch.no_grad():
-            output = module(torch.as_tensor(np.asarray(obs, dtype=np.float32)))
-        return output[0].detach().cpu().numpy()
-
-    return policy_fn
-
-
 def _preflight_policy(module, robot_cfg) -> str | None:
     """用零观测探一次，确认策略与本配置的观测/动作维度匹配。
 
@@ -203,9 +191,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         evaluation = evaluate(
             robot_cfg,
-            _policy_callable(module),
+            module,
             out_dir,
-            suite=suite,
+            names=suite,
             trials=args.trials,
             seed=args.seed,
             target_gait_period_s=args.target_gait_period,

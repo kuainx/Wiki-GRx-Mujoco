@@ -62,7 +62,7 @@ def _walk_metrics(fall_time=None):
             "period_s": _aggregate(0.910),
             "period_error_s": _aggregate(0.010),
             "target_period_s": _aggregate(0.900),
-            "n_onsets": _aggregate(30.0),
+            "n_cycles": _aggregate(30.0),
         },
         "economy": {
             "status": "ok",
@@ -71,8 +71,10 @@ def _walk_metrics(fall_time=None):
             "tau_mean_nm": _aggregate(12.0),
             "tau_rms_nm": _aggregate(15.0),
         },
-        "fall_time": fall_time,
+        "fall": None if fall_time is None else {
+            "t": fall_time, "step": 0, "reason": "attitude"},
         "valid": fall_time is None,
+        "n": 1,
     }
 
 
