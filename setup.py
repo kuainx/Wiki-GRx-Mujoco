@@ -1,4 +1,4 @@
-from setuptools import setup, find_packages
+from setuptools import find_packages, setup
 
 setup(
     name="wiki_grx_mujoco",
@@ -7,7 +7,7 @@ setup(
     author="Jason Chen",
     author_email="xin.chen@fftai.com",
     license="LGPL-3.0",
-    packages=find_packages(),
+    packages=find_packages(where="src"),
     package_dir={"": "src"},
     python_requires=">=3.11",
     install_requires=[
@@ -18,7 +18,7 @@ setup(
         "pynput",
         "matplotlib>=3.7.5",
 
-        "mujoco>=3.0.0",
+        "mujoco>=3.2,<4",
         # "mujoco-python-viewer",
     ]
 )

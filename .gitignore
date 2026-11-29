@@ -35,3 +35,16 @@
 *.egg-info
 
 *.pyc
+
+# ruff
+.ruff_cache/
+
+# mujoco runtime warning log
+MUJOCO_LOG.TXT
+
+# agent working dirs
+.superpowers/
+.tmp/
+
+# evaluation outputs
+eval_results/
