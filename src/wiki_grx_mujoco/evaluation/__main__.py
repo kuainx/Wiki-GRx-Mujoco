@@ -112,6 +112,34 @@ def _policy_callable(module):
     return policy_fn
 
 
+def _preflight_policy(module, robot_cfg) -> str | None:
+    """用零观测探一次，确认策略与本配置的观测/动作维度匹配。
+
+    维度不符的模型（例如按 5 帧堆叠训练的旧策略）否则会在第一次推理时
+    抛出 torch 的内部 traceback，并留下一个空输出目录。
+    """
+    import numpy as np
+    import torch
+
+    expected = robot_cfg.env.num_stack_obs
+    try:
+        with torch.no_grad():
+            output = module(torch.zeros(1, expected))
+    except RuntimeError as exc:
+        first_line = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+        return (
+            f"策略输入维度与评估器不符：模型不接受 {expected} 维观测"
+            f"（num_obs={robot_cfg.env.num_obs} × num_stack={robot_cfg.env.num_stack}）。"
+            f"请确认该策略与该机器人配置的观测拼接方式一致。"
+            f"原始错误：{first_line}"
+        )
+    width = int(np.asarray(output.detach().cpu()).reshape(1, -1).shape[-1])
+    expected_actions = robot_cfg.env.num_actions
+    if width != expected_actions:
+        return f"策略输出维度不符：期望 {expected_actions} 维动作，实际 {width} 维"
+    return None
+
+
 def _versions() -> dict[str, str]:
     import mujoco
     import numpy as np
@@ -166,6 +194,10 @@ def main(argv: list[str] | None = None) -> int:
     if module is None:
         return _fail(f"策略不是可加载的 TorchScript：{policy_path}")
 
+    problem = _preflight_policy(module, robot_cfg)
+    if problem:
+        return _fail(problem)
+
     started_at = _utc_now()
     t0 = time.perf_counter()
     try:
@@ -179,6 +211,8 @@ def main(argv: list[str] | None = None) -> int:
             target_gait_period_s=args.target_gait_period,
             robot=args.robot,
         )
+    except ValueError as exc:  # 已知的输入/策略问题：给结论，不打 traceback
+        return _fail(str(exc))
     except Exception as exc:  # noqa: BLE001 - CLI 边界，任何运行时异常都要转成退出码
         print(f"错误：评估执行失败：{exc}", file=sys.stderr)
         traceback.print_exc()

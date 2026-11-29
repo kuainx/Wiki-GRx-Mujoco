@@ -305,6 +305,23 @@ class TestCli(_TempMixin, unittest.TestCase):
         self.assertIn("TorchScript", err)
         self.assertFalse(out.exists())
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch not installed")
+    def test_policy_input_dim_mismatch_exits_2_without_out(self):
+        import torch
+
+        tmp = self._tmp_dir()
+        policy = tmp / "wrong-input.pt"
+        torch.jit.script(torch.nn.Linear(240, 13)).save(str(policy))
+        out = tmp / "out"
+
+        code, _, err = self._run([
+            "--robot", "N1", "--policy", str(policy), "--out", str(out)])
+
+        self.assertEqual(code, 2)
+        self.assertIn("960", err)
+        self.assertIn("观测", err)
+        self.assertFalse(out.exists())
+
     def test_package_self_check_failure_exits_2(self):
         tmp = self._tmp_dir()
         policy = tmp / "policy.pt"

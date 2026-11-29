@@ -475,7 +475,7 @@ def evaluate(cfg, policy_fn, out_dir, suite=("walk", "push", "payload", "latency
         metrics_out["push"] = {
             "directions": directions,
             "n": len(results),
-            "trials": results,
+            "trials": [item["directions"] for item in results],
         }
 
     if "payload" in suite:
