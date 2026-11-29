@@ -33,7 +33,7 @@ def _gravity_body_via_rotmat(quat_wxyz):
     return rot.T @ np.array([0.0, 0.0, -1.0])
 
 
-def reference_obs(cfg, q, dq, quat, omega, q_obs_default, last_action):
+def reference_obs(cfg, cmd, q, dq, quat, omega, q_obs_default, last_action):
     """逐字复刻原 mjsim.py 190-225 行的单帧观测（48 维 float32）。"""
     q = np.asarray(q, dtype=np.double)
     dq = np.asarray(dq, dtype=np.double)
@@ -68,9 +68,9 @@ def reference_obs(cfg, q, dq, quat, omega, q_obs_default, last_action):
     num_dofs = cfg.observation.num_dofs
     num_actions = cfg.observation.num_actions
 
-    obs[0, 0:1] = cfg.command.lin_vel_x * scaled.lin_vel
-    obs[0, 1:2] = cfg.command.lin_vel_y * scaled.lin_vel
-    obs[0, 2:3] = cfg.command.ang_vel_yaw * scaled.ang_vel
+    obs[0, 0:1] = cmd[0] * scaled.lin_vel
+    obs[0, 1:2] = cmd[1] * scaled.lin_vel
+    obs[0, 2:3] = cmd[2] * scaled.ang_vel
     obs[0, 3:6] = omega_proj * scaled.ang_vel
     obs[0, 6:9] = quat_proj * scaled.gravity
     obs[0, 9 + 0 * num_dofs: 9 + 1 * num_dofs] = \
@@ -157,7 +157,7 @@ class TestObsParity(unittest.TestCase):
             env.data.qvel[:] = rng.normal(0, 0.2, env.model.nv)
             mujoco.mj_forward(env.model, env.data)
             got = env.observe()
-            frame = reference_obs(N1Config, env.data.qpos, env.data.qvel,
+            frame = reference_obs(N1Config, (0.6, -0.2, 0.3), env.data.qpos, env.data.qvel,
                                   env.quat, env.data.qvel[3:6],
                                   env.q_obs_dof_default, env.raw_action)
             stack[0, : num_obs * (num_stack - 1)] = stack[0, num_obs:]
@@ -211,16 +211,209 @@ class TestStepParity(unittest.TestCase):
         self.assertAlmostEqual(float(env.data.qpos[2]), 0.70, delta=0.01)
 
 
-class TestContract(unittest.TestCase):
-    def test_delay_steps_unsupported(self):
+class TestCommand(unittest.TestCase):
+    def test_command_is_per_env(self):
+        env_a = N1Env(N1Config, SCENE)
+        env_b = N1Env(N1Config, SCENE)
+        env_a.set_command(0.5, -0.2, 0.3)
+        env_b.set_command(-0.4, 0.1, 0.0)
+
+        frame = (N1Config.env.num_stack - 1) * N1Config.env.num_obs
+        scaled = N1Config.normalization.obs_scales
+        obs_a = env_a.observe()
+        obs_b = env_b.observe()
+
+        np.testing.assert_allclose(
+            obs_a[0, frame:frame + 3],
+            [0.5 * scaled.lin_vel, -0.2 * scaled.lin_vel, 0.3 * scaled.ang_vel],
+            atol=1e-6, rtol=0)
+        np.testing.assert_allclose(
+            obs_b[0, frame:frame + 3],
+            [-0.4 * scaled.lin_vel, 0.1 * scaled.lin_vel, 0.0],
+            atol=1e-6, rtol=0)
+
+        # 命令保存在 env 实例上，不再改写共享的 N1Config.command 类属性
+        self.assertEqual(N1Config.command.lin_vel_x, 0)
+        self.assertEqual(N1Config.command.lin_vel_y, 0)
+        self.assertEqual(N1Config.command.ang_vel_yaw, 0)
+
+
+class TestFootContact(unittest.TestCase):
+    def test_nonfoot_detection_excludes_all_foot_geoms(self):
+        # 脚上还有未命名的碰撞 mesh（foot_pitch_link 等），只认鞋底 box 会把脚自身
+        # 判成“非足底”，负载/走路时误报。判据必须是整条脚（body 名含 foot）。
+        env = N1Env(N1Config, SCENE)
+        foot_geoms = {i for i in range(env.model.ngeom)
+                      if "foot" in env.model.body(env.model.geom_bodyid[i]).name}
+
+        self.assertTrue(foot_geoms <= set(env._foot_body_geom_ids))
+        self.assertNotIn(int(env.model.geom("floor").id), env._foot_body_geom_ids)
+
+    def test_foot_force_matches_manual_scan(self):
+        env = N1Env(N1Config, SCENE)
+        for _ in range(60):
+            env.step(np.zeros(13))
+
+        foot_ids = [set(), set()]
+        for i in range(env.model.ngeom):
+            name = env.model.geom(i).name
+            if name.startswith("l_foot_sole"):
+                foot_ids[0].add(i)
+            elif name.startswith("r_foot_sole"):
+                foot_ids[1].add(i)
+        floor = int(env.model.geom("floor").id)
+
+        expected = np.zeros(2)
+        force = np.zeros(6)
+        for i in range(env.data.ncon):
+            c = env.data.contact[i]
+            if c.geom1 != floor and c.geom2 != floor:
+                continue
+            for k in range(2):
+                if c.geom1 in foot_ids[k] or c.geom2 in foot_ids[k]:
+                    mujoco.mj_contactForce(env.model, env.data, i, force)
+                    expected[k] += force[0]
+
+        np.testing.assert_allclose(env.foot_force(), expected, atol=1e-9, rtol=0)
+
+    def test_foot_contact_and_force_after_reset(self):
+        env = N1Env(N1Config, SCENE)
+        env.reset()
+
+        contact = env.foot_contact()
+        force = env.foot_force()
+
+        self.assertEqual(contact.shape, (2,))
+        self.assertTrue(bool(contact.any()))
+        self.assertTrue(np.all(np.isfinite(force)))
+        self.assertTrue(np.all(force >= 0.0))
+
+    def test_floor_nonfoot_contact_false_in_air(self):
+        env = N1Env(N1Config, SCENE)
+        env.reset()
+        env.data.qpos[2] += 0.3
+        mujoco.mj_forward(env.model, env.data)
+
+        self.assertFalse(env.floor_nonfoot_contact())
+        self.assertFalse(bool(env.foot_contact().any()))
+
+    def test_floor_nonfoot_contact_detects_collapse(self):
+        env = N1Env(N1Config, SCENE)
+        env.reset()
+        env.data.qpos[2] = 0.1
+        mujoco.mj_forward(env.model, env.data)
+
+        self.assertTrue(env.floor_nonfoot_contact())
+
+
+class TestActionDelay(unittest.TestCase):
+    def test_two_step_delay_applies_old_action(self):
+        env = N1Env(N1Config, SCENE)
+        applied = []
+        for value in (0.0, 0.5, 0.0, 0.0, 0.0):
+            env.step(np.full(13, value), delay_steps=2)
+            applied.append(float(env.raw_action[0]))
+
+        # 前两步冷启动用最早可用动作，第 3 步起下发 2 步前的输入
+        self.assertEqual(applied, [0.0, 0.0, 0.0, 0.5, 0.0])
+
+    def test_zero_delay_matches_current_action(self):
+        env = N1Env(N1Config, SCENE)
+        for value in (0.1, -0.4, 0.8):
+            env.step(np.full(13, value), delay_steps=0)
+            self.assertEqual(float(env.raw_action[0]), value)
+
+    def test_negative_delay_raises(self):
         env = N1Env(N1Config, SCENE)
         with self.assertRaises(ValueError):
-            env.step(np.zeros(13), delay_steps=1)
+            env.step(np.zeros(13), delay_steps=-1)
 
-    def test_payload_unsupported(self):
-        with self.assertRaises(NotImplementedError):
-            N1Env(N1Config, SCENE, payload_kg=5.0)
+    def test_delay_beyond_queue_length_raises(self):
+        # 队列有界，超长延迟必须报错而不是静默截断成更小的延迟
+        env = N1Env(N1Config, SCENE)
+        with self.assertRaises(ValueError):
+            env.step(np.zeros(13), delay_steps=64)
 
+    def test_reset_clears_delay_history(self):
+        env = N1Env(N1Config, SCENE)
+        env.step(np.full(13, 0.5), delay_steps=2)
+        env.reset()
+        env.step(np.full(13, -0.3), delay_steps=2)
+
+        self.assertEqual(float(env.raw_action[0]), -0.3)
+
+
+class TestPayload(unittest.TestCase):
+    def test_payload_adds_exact_mass(self):
+        base = N1Env(N1Config, SCENE)
+        loaded = N1Env(N1Config, SCENE, payload_kg=3.0)
+
+        added = loaded.model.body_mass.sum() - base.model.body_mass.sum()
+
+        self.assertAlmostEqual(float(added), 3.0, places=6)
+
+    def test_zero_payload_keeps_model_topology(self):
+        reference = mujoco.MjModel.from_xml_path(SCENE)
+        env = N1Env(N1Config, SCENE)
+
+        self.assertEqual(env.model.nbody, reference.nbody)
+        self.assertEqual(env.model.ngeom, reference.ngeom)
+        self.assertEqual(env.model.nq, reference.nq)
+        self.assertEqual(env.model.nv, reference.nv)
+
+    def test_payload_mass_is_at_torso_com(self):
+        loaded = N1Env(N1Config, SCENE, payload_kg=3.0)
+        mujoco.mj_forward(loaded.model, loaded.data)
+
+        payload = loaded.model.body("payload").id
+        torso = loaded.model.body("torso_link").id
+        np.testing.assert_allclose(loaded.data.xipos[payload],
+                                   loaded.data.xipos[torso],
+                                   atol=1e-12, rtol=0)
+
+
+class TestPush(unittest.TestCase):
+    def test_push_sets_and_auto_clears(self):
+        env = N1Env(N1Config, SCENE)
+        bid = env.base_body_id()
+        env.apply_push(np.array([100.0, 0.0, 0.0]), 0.2)
+        self.assertAlmostEqual(float(env.data.xfrc_applied[bid, 0]), 100.0)
+
+        for _ in range(5):
+            env.step(np.zeros(13))
+        self.assertAlmostEqual(float(env.data.xfrc_applied[bid, 0]), 100.0)
+
+        for _ in range(6):
+            env.step(np.zeros(13))
+        self.assertEqual(float(env.data.xfrc_applied[bid, 0]), 0.0)
+
+    def test_zero_push_clears_force(self):
+        env = N1Env(N1Config, SCENE)
+        bid = env.base_body_id()
+        env.apply_push(np.array([60.0, 0.0, 0.0]))
+        self.assertAlmostEqual(float(env.data.xfrc_applied[bid, 0]), 60.0)
+
+        env.apply_push(np.zeros(3))
+        self.assertEqual(float(env.data.xfrc_applied[bid, 0]), 0.0)
+
+    def test_apply_push_none_clears_without_nan(self):
+        env = N1Env(N1Config, SCENE)
+        bid = env.base_body_id()
+        env.apply_push(np.array([60.0, 0.0, 0.0]))
+        env.apply_push(None)
+
+        self.assertEqual(float(env.data.xfrc_applied[bid, 0]), 0.0)
+        self.assertFalse(np.isnan(env.data.xfrc_applied).any())
+
+    def test_apply_push_rejects_non_finite_and_bad_shape(self):
+        env = N1Env(N1Config, SCENE)
+        with self.assertRaises(ValueError):
+            env.apply_push(np.array([np.nan, 0.0, 0.0]))
+        with self.assertRaises(ValueError):
+            env.apply_push(np.array([1.0, 2.0]))
+
+
+class TestContract(unittest.TestCase):
     def test_interface_shapes(self):
         env = N1Env(N1Config, SCENE)
         self.assertEqual(env.base_body_id(), 1)
