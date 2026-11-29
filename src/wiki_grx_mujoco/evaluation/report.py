@@ -98,6 +98,17 @@ def _stat(node: Any, digits: int = _DIGITS) -> str:
     return f"{float(mean):.{digits}f} ± {float(std or 0.0):.{digits}f}"
 
 
+def _stat_max(values: Any) -> str:
+    """多级结果里取均值的最大者（push 的最坏情况）。"""
+    stats = [value for value in values or []
+             if isinstance(value, Mapping)
+             and _scalar(value.get("mean")) is not None
+             and value.get("mean") is not None]
+    if not stats:
+        return "—"
+    return _stat(max(stats, key=lambda item: float(_scalar(item["mean"]))))
+
+
 def _ladder(stats: Any, unit: str, capped: bool) -> str:
     mean = _scalar(stats.get("mean") if isinstance(stats, Mapping) else stats)
     if mean is None:
@@ -191,26 +202,35 @@ def _walk_section(walk: Mapping[str, Any]) -> list[str]:
 
 def _push_section(push: Mapping[str, Any]) -> list[str]:
     rows = []
-    for direction, result in (push.get("directions") or {}).items():
-        capped = bool(result.get("capped"))
+    failed = []
+    for result in push.get("directions") or []:
+        direction = result.get("direction", "?")
+        levels = result.get("levels") or []
+        passing = [level for level in levels if level.get("valid")]
+        if any(not level.get("valid") for level in levels) and not passing:
+            failed.append(direction)
         rows.append(
             (
                 f"{direction} 方向",
-                _ladder(result.get("max_pass_n"), "N", capped),
-                _stat(result.get("recovery_s")),
-                _stat(result.get("peak_roll_deg")),
-                _stat(result.get("peak_pitch_deg")),
+                _ladder(result.get("max_pass_n"), "N", bool(result.get("capped"))),
+                _stat_max([level.get("recovery_s") for level in passing]),
+                _stat_max([level.get("peak_roll_deg") for level in passing]),
+                _stat_max([level.get("peak_pitch_deg") for level in passing]),
             )
         )
-    failed = [direction for direction, result in
-              (push.get("directions") or {}).items()
-              if result.get("failed_trials")]
     lines = ["## 抗干扰（push）", ""]
     lines += _table(rows, ("方向", "最大承受推力", "恢复时间 (s)",
                            "最大横滚偏移 (°)", "最大俯仰偏移 (°)"))
+    capped_flags = [bool(result.get("capped")) for result in push.get("directions") or []]
+    if capped_flags and all(capped_flags):
+        capped_text = "是（全部方向）"
+    elif any(capped_flags):
+        capped_text = "部分（有方向触顶）"
+    else:
+        capped_text = "否"
     lines += [
         "",
-        f"- 是否触顶：{_fmt(bool(push.get('capped')))}（触顶表示测试力已用尽仍未失稳）",
+        f"- 是否触顶：{capped_text}（触顶表示测试力已用尽仍未失稳）",
     ]
     if failed:
         lines.append(f"- 有 trial 在最小力级即跌倒：{', '.join(failed)}"

@@ -160,13 +160,15 @@ class TestReport(_TempMixin, unittest.TestCase):
         tmp = self._tmp_dir()
         metrics = {
             "push": {
-                "directions": {
-                    "+x": {
+                "directions": [
+                    {
+                        "direction": "+x",
                         "max_pass_n": _aggregate(200.0),
                         "worst_pass_n": 180.0,
                         "capped": True,
-                    },
-                },
+                        "levels": [],
+                    }
+                ],
                 "n": 1,
                 "trials": [],
             },

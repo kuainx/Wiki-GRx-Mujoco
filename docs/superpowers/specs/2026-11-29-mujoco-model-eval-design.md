@@ -186,24 +186,25 @@ def evaluate(cfg, policy, out_dir: str, suite: list[str]) -> dict  # 返回完�
 5. **策略实跑**（需 torch，`unittest.skipUnless`）：`policy_jit_walk_refine.pt` 跑全套并断言 `response_delta_vx > 0.5`、walk 不跌倒、步态周期在 (0.2, 1.2) s 内。
 6. **导入路径自检**：测试断言 `wiki_grx_mujoco.__file__` 位于本仓库 `src/` 下，防止误加载其他克隆；`evaluation/__main__.py` 启动时同样校验，不通过则直接报错退出并打印实际路径。
 
-**实现后的实测结果**（`python -m wiki_grx_mujoco.evaluation --robot N1 --policy robots/N1/policy/policy_jit_walk_refine.pt --out eval_results/final --suite all --trials 1`，K=1，wall 约 3 min）：
+**实现后的实测结果**（`python -m wiki_grx_mujoco.evaluation --robot N1 --policy robots/N1/policy/policy_jit_walk_refine.pt --out eval_results/final3 --suite all --trials 1`，schema 2.0，K=1，wall 约 30 s）：
 
 | 指标 | 实测值 |
 | --- | --- |
-| 前向速度 MAE | 0.018 m/s |
-| 横向速度 MAE | 0.060 m/s |
-| 航向角 MAE / 峰值 | 5.13° / 17.42° |
+| 前向速度 MAE / 平均偏差 / RMSE | 0.031 / 0.010 / 0.068 m/s |
+| 横向速度 MAE | 0.062 m/s |
+| 航向角 MAE / 峰值 | 3.77° / 17.93° |
 | 指令响应 Δvx | 1.00 m/s |
-| 横滚角均值 / 标准差 | −0.005° / 0.42° |
-| 俯仰角均值 / 标准差 | −0.13° / 0.64° |
-| 步态周期 | 0.49 s（目标 0.9 s，误差 0.41 s） |
-| 平均功率 / 累计能量 | 120.7 W / 2407.6 J |
-| 平均关节力矩 | 9.25 N·m |
-| 推力上限（+x / −x / +y） | ≥200 N（capped）/ ≥200 N（capped）/ 140 N |
+| 横滚角均值 / 标准差 | −0.004° / 0.421° |
+| 俯仰角均值 / 标准差 | −0.128° / 0.271° |
+| 步态周期 | 0.500 s（目标 0.9 s，误差 0.400 s，123 个周期） |
+| 平均功率 / 累计能量 | 134.6 W / 3765.5 J |
+| 关节力矩均值 / RMS | 9.75 / 13.62 N·m |
+| 推力上限 +x / −x | ≥200 N（capped，恢复 0.00 s，峰值 <1.1°） |
+| 推力上限 +y | 160 N（恢复 0.54 s，峰值 1.32°） |
 | 配重上限 | ≥10 kg（capped） |
 | 推理延迟容忍 | 2 控制步（40 ms） |
 
-注：步态周期实测 0.49 s 与部署契约里的 0.9 s 不一致，说明该策略自身步频约 2 Hz，不是评估器误差（触地上升沿 63 次、周期稳定）；§9 原先“周期≈0.9 s、推 60 N 失稳”的预估以实测为准修正。
+注：步态周期实测 0.50 s 与部署契约里的 0.9 s 不一致，说明该策略自身步频约 2 Hz，不是评估器误差（123 个触地上升沿周期稳定）；§9 原先“周期≈0.9 s、推 60 N 失稳”的预估以实测为准修正。
 
 ## 10. 风险与未决点
 

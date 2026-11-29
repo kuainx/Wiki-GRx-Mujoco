@@ -217,6 +217,7 @@ def run_push(robot_cfg, policy_module, spec: PushSpec, trial: int, seed: int,
     fall = analysis.detect_fall(rec)
     result = analysis.robustness(rec, pulse, fall)
     result["valid"] = fall is None and result["status"] == "ok"
+    result["fall"] = fall
     result["force_n"] = spec.force_n
     result["direction"] = spec.direction
     return rec, result
@@ -230,10 +231,10 @@ def run_payload(robot_cfg, policy_module, spec: PayloadSpec, trial: int, seed: i
     rng = np.random.default_rng(seed)
     _, episode = _recording(robot_cfg, policy_module, spec.mass_kg, 0, rng, perturb)
     fallen = _warmup(episode, spec.warmup_s)
-    episode.mark("walk.start")
     episode.set_command(*WALK_CMD_SI)
-    if fallen or _run_chunked(episode, _steps(spec.walk_s)):
-        episode.mark("walk.end")
+    episode.mark("walk.start")
+    fallen = _run_chunked(episode, _steps(spec.walk_s)) or fallen
+    episode.mark("walk.end")
     rec = episode.finish()
     rec.save_npz(out_dir / "raw" / f"payload_{int(spec.mass_kg)}kg_trial{trial}.npz")
 
@@ -502,11 +503,12 @@ def evaluate(robot_cfg, policy_module, out_dir, suite: Suite | None = None, *,
             run_trials("walk", suite.walk, run_walk))
 
     if "push" in names:
+        first_push = suite.pushes[0] if suite.pushes else None
         scenarios["push"] = {
-            "warmup_s": suite.push.warmup_s,
-            "pulse_at_s": suite.push.pulse_at_s,
-            "pulse_s": suite.push.pulse_s,
-            "horizon_s": suite.push.horizon_s,
+            "warmup_s": None if first_push is None else first_push.warmup_s,
+            "pulse_at_s": None if first_push is None else first_push.pulse_at_s,
+            "pulse_s": None if first_push is None else first_push.pulse_s,
+            "horizon_s": None if first_push is None else first_push.horizon_s,
             "forces": sorted({spec.force_n for spec in suite.pushes}),
             "directions": sorted({spec.direction for spec in suite.pushes}),
         }
@@ -560,6 +562,7 @@ def evaluate(robot_cfg, policy_module, out_dir, suite: Suite | None = None, *,
         "schema_version": SCHEMA_VERSION,
         "metadata": {
             "robot": robot,
+            "model_path": _model_path(robot_cfg),
             "suite": list(names),
             "trials": trials,
             "seed": seed,
