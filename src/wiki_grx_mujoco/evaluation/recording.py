@@ -57,6 +57,13 @@ class Recording:
     def __getitem__(self, name):
         return self._columns[name]
 
+    def __getattr__(self, name):
+        """`rec.quat` 等价于 `rec["quat"]`；未知名字照常抛 AttributeError。"""
+        try:
+            return self._columns[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
     def __len__(self) -> int:
         return self._n
 
