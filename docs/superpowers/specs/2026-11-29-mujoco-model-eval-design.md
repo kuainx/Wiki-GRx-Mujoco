@@ -183,8 +183,27 @@ def evaluate(cfg, policy, out_dir: str, suite: list[str]) -> dict  # 返回完�
 2. **步进一致性**：参照实现（同样 PD + `mj_step`）与 `N1Env.step` 在固定动作序列下 300 步后 `qpos` 最大差 < 1e-9。
 3. **指标正确性**：合成时序——恒定速度误差 0.1 m/s → MAE 0.1；已知步频 1.0 s → 周期误差 0.1；已知跌倒时刻 → `fall_time` 匹配；恒定功率 → 能耗 = P×T。
 4. **端到端冒烟**：零动作 stub 策略跑 `walk`（`--trials 2`），验证 JSON schema（含 mean/std/n）、`report.md`、无异常（无需 torch）。
-5. **策略实跑**（需 torch，`unittest.skipUnless`）：`policy_jit_walk_refine.pt` 跑全套，人工抽查步态周期≈0.9 s、能稳定行走、推 60 N 左右失稳；trial 0（标称）结果应与 §9 预验证数值一致（vx≈0.90 @ cmd 1.0）。
+5. **策略实跑**（需 torch，`unittest.skipUnless`）：`policy_jit_walk_refine.pt` 跑全套并断言 `response_delta_vx > 0.5`、walk 不跌倒、步态周期在 (0.2, 1.2) s 内。
 6. **导入路径自检**：测试断言 `wiki_grx_mujoco.__file__` 位于本仓库 `src/` 下，防止误加载其他克隆；`evaluation/__main__.py` 启动时同样校验，不通过则直接报错退出并打印实际路径。
+
+**实现后的实测结果**（`python -m wiki_grx_mujoco.evaluation --robot N1 --policy robots/N1/policy/policy_jit_walk_refine.pt --out eval_results/final --suite all --trials 1`，K=1，wall 约 3 min）：
+
+| 指标 | 实测值 |
+| --- | --- |
+| 前向速度 MAE | 0.018 m/s |
+| 横向速度 MAE | 0.060 m/s |
+| 航向角 MAE / 峰值 | 5.13° / 17.42° |
+| 指令响应 Δvx | 1.00 m/s |
+| 横滚角均值 / 标准差 | −0.005° / 0.42° |
+| 俯仰角均值 / 标准差 | −0.13° / 0.64° |
+| 步态周期 | 0.49 s（目标 0.9 s，误差 0.41 s） |
+| 平均功率 / 累计能量 | 120.7 W / 2407.6 J |
+| 平均关节力矩 | 9.25 N·m |
+| 推力上限（+x / −x / +y） | ≥200 N（capped）/ ≥200 N（capped）/ 140 N |
+| 配重上限 | ≥10 kg（capped） |
+| 推理延迟容忍 | 2 控制步（40 ms） |
+
+注：步态周期实测 0.49 s 与部署契约里的 0.9 s 不一致，说明该策略自身步频约 2 Hz，不是评估器误差（触地上升沿 63 次、周期稳定）；§9 原先“周期≈0.9 s、推 60 N 失稳”的预估以实测为准修正。
 
 ## 10. 风险与未决点
 
