@@ -55,6 +55,8 @@ def _drive(env, rec, policy_fn, cmd, seconds, delay_steps=0):
             raise ValueError(
                 f"policy_fn must return shape ({expected},) on every call, "
                 f"got {action.shape}")
+        if not np.all(np.isfinite(action)):
+            raise ValueError("policy_fn returned non-finite action values")
         env.step(action, delay_steps=delay_steps)
         rec.capture(action, cmd)
 
@@ -179,7 +181,7 @@ def run_push(env, spec, policy_fn, trial, seed=0):
 
             jitter = getattr(env, "push_jitter_s", 0.0) if trial > 0 else 0.0
             _drive(env, rec, policy_fn, (0.5, 0.0, 0.0),
-                   max(0.1, spec.walk_s + jitter))
+                   max(0.1, spec.pulse_at_s - spec.warmup_s + jitter))
 
             yaw = float(metrics.attitude_deg(env.quat)[2])
             env.apply_push(_direction_vector(direction, np.radians(yaw)) * force_n,
@@ -331,10 +333,11 @@ def _ladder_across_trials(per_trial, pass_key, worst_key, capped_key="capped"):
     """阶梯类：max_pass 给聚合，worst 取最差 trial（设计 §5.1）。"""
     passes = [item[pass_key] for item in per_trial
               if item is not None and item.get(pass_key) is not None]
-    worst = [item[worst_key] for item in per_trial
-             if item is not None and item.get(worst_key) is not None]
+    worst = [item[worst_key] if item.get(worst_key) is not None else 0.0
+             for item in per_trial if item is not None]
     return {
         pass_key: metrics.aggregate(passes),
+        # 首级就失败的 trial 记 0，不能从“最差值”里消失。
         worst_key: min(worst) if worst else None,
         capped_key: bool(per_trial) and all(
             item.get(capped_key) for item in per_trial if item is not None),
@@ -411,36 +414,68 @@ def evaluate(cfg, policy_fn, out_dir, suite=("walk", "push", "payload", "latency
             _save(out_dir, "walk", "", trial, record)
             per_trial.append(_walk_trial_metrics(record, spec,
                                                  target_gait_period_s))
-        metrics_out["walk"] = aggregate_trials(per_trial)
+        valid = [item for item in per_trial if item.get("valid")]
+        invalid = [index for index, item in enumerate(per_trial)
+                   if not item.get("valid")]
+        if not valid:
+            metrics_out["walk"] = {
+                "status": "invalid", "n": 0,
+                "invalid_trials": invalid, "trials": per_trial,
+            }
+        else:
+            # 跌倒 trial 的跟踪/稳定/步态数值没有意义，只进 trials 明细。
+            summary = aggregate_trials(valid)
+            summary["invalid_trials"] = invalid
+            summary["trials"] = per_trial
+            metrics_out["walk"] = summary
 
     if "push" in suite:
         spec = specs["push"]
-        per_trial = []
+        results = []
         for trial in range(trials):
             result = run_push(env, spec, policy_fn, trial, seed=seed)
             for label, record in result["records"].items():
                 _save(out_dir, "push", label, trial, record)
-            per_trial.append({
-                name: {"max_pass_n": direction["max_pass_n"],
-                       "capped": direction["capped"]}
-                for name, direction in result["directions"].items()
-            })
+            results.append(result)
 
-        names = list(per_trial[0]) if per_trial else []
+        names = list(results[0]["directions"]) if results else []
         directions = {}
         for name in names:
-            # 零力就倒时 max_pass_n 为 None，不能让 aggregate 吃 None。
-            passes = [trial[name]["max_pass_n"] for trial in per_trial
-                      if trial[name]["max_pass_n"] is not None]
+            passes = [item["directions"][name]["max_pass_n"]
+                      for item in results
+                      if item["directions"][name]["max_pass_n"] is not None]
+            failed_trials = sum(
+                1 for item in results
+                if item["directions"][name]["max_pass_n"] is None)
+            # 首级就倒的 trial 记 0，最差值不能被掩掉。
+            worst = [item["directions"][name]["max_pass_n"]
+                     if item["directions"][name]["max_pass_n"] is not None
+                     else 0.0 for item in results]
+            best_levels = []
+            for item in results:
+                levels = [level for level in item["directions"][name]["levels"]
+                          if level["valid"]]
+                if levels:
+                    best_levels.append(max(levels, key=lambda level: level["force_n"]))
             directions[name] = {
                 "max_pass_n": metrics.aggregate(passes),
-                "worst_pass_n": min(passes) if passes else None,
-                "capped": all(trial[name]["capped"] for trial in per_trial),
+                "worst_pass_n": min(worst) if worst else None,
+                "failed_trials": failed_trials,
+                "capped": all(item["directions"][name]["capped"]
+                              for item in results),
+                # 设计 §5.2/§5.3：恢复时间与最大姿态偏移按最大通过级汇总。
+                "recovery_s": metrics.aggregate(
+                    [level["recovery_s"] for level in best_levels
+                     if level["recovery_s"] is not None]),
+                "peak_roll_deg": metrics.aggregate(
+                    [level["peak_roll_deg"] for level in best_levels]),
+                "peak_pitch_deg": metrics.aggregate(
+                    [level["peak_pitch_deg"] for level in best_levels]),
             }
         metrics_out["push"] = {
             "directions": directions,
-            "n": len(per_trial),
-            "trials": per_trial,
+            "n": len(results),
+            "trials": results,
         }
 
     if "payload" in suite:

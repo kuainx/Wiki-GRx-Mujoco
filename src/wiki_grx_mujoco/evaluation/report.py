@@ -106,9 +106,12 @@ def _ladder(stats: Any, unit: str, capped: bool) -> str:
     return f"{prefix}{mean:g} {unit}".strip()
 
 
-def _table(rows: list[tuple[str, str]], header: tuple[str, str]) -> list[str]:
-    lines = [f"| {header[0]} | {header[1]} |", "| --- | --- |"]
-    lines.extend(f"| {name} | {value} |" for name, value in rows)
+def _table(rows: list[tuple], header: tuple[str, ...]) -> list[str]:
+    width = len(header)
+    lines = ["| " + " | ".join(header) + " |",
+             "| " + " | ".join(["---"] * width) + " |"]
+    lines.extend(
+        "| " + " | ".join(str(cell) for cell in row) + " |" for row in rows)
     return lines
 
 
@@ -165,6 +168,12 @@ def _walk_section(walk: Mapping[str, Any]) -> list[str]:
             "- 跌倒：" + ("未检测到跌倒" if fall is None else f"{float(fall):.2f} s")
         )
         lines.append("")
+    invalid = walk.get("invalid_trials") or []
+    if invalid:
+        lines.append(
+            f"- 跌倒 trial 已排除出统计（编号 {invalid}），只保留在明细中。"
+        )
+        lines.append("")
 
     lines += ["## 能耗", ""]
     lines += _table(
@@ -188,15 +197,25 @@ def _push_section(push: Mapping[str, Any]) -> list[str]:
             (
                 f"{direction} 方向",
                 _ladder(result.get("max_pass_n"), "N", capped),
+                _stat(result.get("recovery_s")),
+                _stat(result.get("peak_roll_deg")),
+                _stat(result.get("peak_pitch_deg")),
             )
         )
+    failed = [direction for direction, result in
+              (push.get("directions") or {}).items()
+              if result.get("failed_trials")]
     lines = ["## 抗干扰（push）", ""]
-    lines += _table(rows, ("方向", "最大承受推力"))
+    lines += _table(rows, ("方向", "最大承受推力", "恢复时间 (s)",
+                           "最大横滚偏移 (°)", "最大俯仰偏移 (°)"))
     lines += [
         "",
         f"- 是否触顶：{_fmt(bool(push.get('capped')))}（触顶表示测试力已用尽仍未失稳）",
-        "",
     ]
+    if failed:
+        lines.append(f"- 有 trial 在最小力级即跌倒：{', '.join(failed)}"
+                     "（最差值记 0 N）")
+    lines.append("")
     return lines
 
 

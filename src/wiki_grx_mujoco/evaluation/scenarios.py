@@ -28,7 +28,8 @@ class WalkSpec:
 @dataclass(frozen=True)
 class PushSpec:
     warmup_s: float = 2.0
-    walk_s: float = 5.0
+    # 设计 §6：从 t=0 起算绝对时刻，行走到 5 s 再加脉冲（不是热身后再走 5 s）。
+    pulse_at_s: float = 5.0
     pulse_s: float = 0.2
     horizon_s: float = 12.0
     forces: tuple = PUSH_FORCES_N

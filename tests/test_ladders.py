@@ -56,7 +56,11 @@ class TestRunnerSmoke(unittest.TestCase):
                        suite=["walk"], trials=2)
         self.assertEqual(doc["schema_version"], "1.0")
         self.assertIn("walk", doc["scenarios"])
-        self.assertEqual(doc["metrics"]["walk"]["tracking"]["vx"]["n"], 2)
+        # 零策略站不住（约 3 s 跌倒），walk 应整体标记 invalid 而不是给假指标。
+        walk = doc["metrics"]["walk"]
+        self.assertEqual(walk["status"], "invalid")
+        self.assertEqual(walk["n"], 0)
+        self.assertEqual(walk["invalid_trials"], [0, 1])
         self.assertTrue(glob.glob(os.path.join(tmp, "raw", "*.npz")))
 
     def test_bad_action_shape_raises(self):
@@ -112,6 +116,77 @@ class TestRunnerSemantics(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             evaluate(N1Config, policy, self._out_dir(), suite=["walk"])
+
+    def test_nan_action_mid_run_raises(self):
+        calls = {"n": 0}
+
+        def policy(obs):
+            calls["n"] += 1
+            return np.zeros(13) if calls["n"] == 1 else np.full(13, np.nan)
+
+        with self.assertRaises(ValueError):
+            evaluate(N1Config, policy, self._out_dir(), suite=["walk"])
+
+    def test_ladder_worst_counts_trial_that_failed_every_level(self):
+        summary = runner._ladder_across_trials(
+            [
+                {"max_pass_kg": None, "worst_pass_kg": None, "capped": False},
+                {"max_pass_kg": 10.0, "worst_pass_kg": 10.0, "capped": True},
+            ],
+            "max_pass_kg",
+            "worst_pass_kg",
+        )
+        # 首级就失败的 trial 不能从最差值里消失。
+        self.assertEqual(summary["worst_pass_kg"], 0.0)
+        self.assertAlmostEqual(summary["max_pass_kg"]["mean"], 10.0)
+
+    def test_push_worst_counts_trial_failing_at_min_force(self):
+        def result(max_pass):
+            return {
+                "directions": {
+                    "+x": {"max_pass_n": max_pass, "capped": False,
+                           "levels": []},
+                },
+                "records": {},
+            }
+
+        with mock.patch.object(runner, "run_push",
+                               side_effect=[result(None), result(100.0)]):
+            doc = evaluate(N1Config, lambda obs: np.zeros(13),
+                           self._out_dir(), suite=["push"], trials=2)
+        direction = doc["metrics"]["push"]["directions"]["+x"]
+        self.assertEqual(direction["worst_pass_n"], 0.0)
+        self.assertEqual(direction["max_pass_n"]["mean"], 100.0)
+
+    def test_walk_invalid_trials_excluded_from_aggregate(self):
+        good = {"tracking": {"vx": {"mae": 0.1, "n": 5}}, "valid": True}
+        bad = {"tracking": {"vx": {"mae": 9.9, "n": 5}}, "valid": False}
+        with mock.patch.object(runner, "run_walk", return_value=None), \
+                mock.patch.object(runner, "_walk_trial_metrics",
+                                  side_effect=[bad, good]), \
+                mock.patch.object(runner, "_save"):
+            doc = evaluate(N1Config, lambda obs: np.zeros(13),
+                           self._out_dir(), suite=["walk"], trials=2)
+        walk = doc["metrics"]["walk"]
+        self.assertEqual(walk["n"], 1)
+        self.assertEqual(walk["invalid_trials"], [0])
+        self.assertAlmostEqual(walk["tracking"]["vx"]["mae"]["mean"], 0.1)
+
+    def test_push_pulse_starts_at_absolute_five_seconds(self):
+        cfg = N1Config
+        env = N1Env(cfg, runner._model_path(cfg, "N1"))
+        starts = []
+        real_apply = env.apply_push
+
+        def spy(force_xyz, duration_s=None):
+            starts.append(float(env.data.time))
+            return real_apply(force_xyz, duration_s=duration_s)
+
+        env.apply_push = spy
+        spec = runner.DEFAULT_SUITE["push"]
+        runner.run_push(env, spec, lambda obs: np.zeros(13), trial=0, seed=0)
+        # 设计：热身 2 s 后行走到绝对 t=5 s 再加脉冲。
+        self.assertAlmostEqual(starts[0], 5.0, delta=0.1)
 
     def test_aggregate_trials_counts_trials_and_keeps_leaf_n(self):
         out = aggregate_trials([
