@@ -45,3 +45,6 @@ MUJOCO_LOG.TXT
 # agent working dirs
 .superpowers/
 .tmp/
+
+# evaluation outputs
+eval_results/

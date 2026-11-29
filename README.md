@@ -41,6 +41,28 @@
    python main.py --robot=N1
    ```
 
+2. 模型效果评估
+
+   在无界面的 MuJoCo 中跑固定场景套件，输出可复现的量化报告：
+   ```
+   python -m wiki_grx_mujoco.evaluation --robot N1 --policy <策略.pt> \
+       --suite all --trials 1 --seed 0 --target-gait-period 0.9
+   ```
+
+   参数：`--suite` 可选 `walk,push,payload,latency` 的子集（`all` 为四场景全跑）；
+   `--out` 缺省为 `eval_results/<UTC 时间戳>`。输出目录包含：
+
+   * `raw/`：每个场景每次试验的完整轨迹（`.npz`）
+   * `metrics.json`：机器可读结果（含策略 SHA256、包路径、依赖版本、Git commit、起止时间）
+   * `report.md`：中文 Markdown 报告（表头中文，含各项指标均值 ± 标准差）
+
+   `sim_to_real` 与 `tuning_efficiency` 目前恒为 `not_collected`——前者需要真机实测，
+   后者需要多轮调参对比，均不在本评测流程范围内。
+
+   启动前校验失败时退出码为 2 且不会创建输出目录：未知机器人、策略文件缺失、
+   策略不是可加载的 TorchScript、输出目录不可写；若 `wiki_grx_mujoco` 不是从本仓库
+   `src/` 加载（例如误用了其他克隆），同样以 2 退出并给出中文错误。
+
 ---
 
 感谢您对傅利叶智能 N1 机器人项目的关注！
