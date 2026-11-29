@@ -18,7 +18,7 @@ setup(
         "pynput",
         "matplotlib>=3.7.5",
 
-        "mujoco>=3.0.0",
+        "mujoco>=3.2,<4",
         # "mujoco-python-viewer",
     ]
 )
