@@ -15,6 +15,7 @@ from wiki_grx_mujoco.evaluation.analysis import (
     payload_result,
     robustness,
     stability,
+    straightness,
     tracking,
 )
 from wiki_grx_mujoco.evaluation.recording import Recording, Window
@@ -36,9 +37,12 @@ def _quat(roll=0.0, pitch=0.0, yaw=0.0):
 
 
 def make_rec(n=200, vx=0.0, vy=0.0, yaw=0.0, cmd=(0.0, 0.0, 0.0), tau=0.0,
-             dq=0.0, contact=None, z=0.7, roll=0.0, pitch=0.0, times=None):
+             dq=0.0, contact=None, z=0.7, roll=0.0, pitch=0.0, times=None,
+             x=0.0, y=0.0):
     t = (np.arange(n) + 1) * DT if times is None else np.asarray(times)
     qpos = np.zeros((n, 30))
+    qpos[:, 0] = np.broadcast_to(np.asarray(x, dtype=float), (n,))
+    qpos[:, 1] = np.broadcast_to(np.asarray(y, dtype=float), (n,))
     qpos[:, 2] = z
     qvel = np.zeros((n, 29))
     qvel[:, 0] = vx
@@ -49,9 +53,15 @@ def make_rec(n=200, vx=0.0, vy=0.0, yaw=0.0, cmd=(0.0, 0.0, 0.0), tau=0.0,
         qvel[:, 6 + ACTUATED] = np.asarray(dq, dtype=float)[:, None]
     tau_column = np.full((n, 23), tau) if np.ndim(tau) == 0 else np.repeat(
         np.asarray(tau, dtype=float)[:, None], 23, axis=1)
-    quat = np.stack([_quat(roll=r, pitch=pitch, yaw=yaw)
-                     for r in (np.atleast_1d(roll) if np.ndim(roll) else [roll])]) \
-        if np.ndim(roll) else np.tile(_quat(roll=roll, pitch=pitch, yaw=yaw), (n, 1))
+    if np.ndim(roll) or np.ndim(pitch) or np.ndim(yaw):
+        quat = np.stack([
+            _quat(roll=np.broadcast_to(roll, (n,))[k],
+                  pitch=np.broadcast_to(pitch, (n,))[k],
+                  yaw=np.broadcast_to(yaw, (n,))[k])
+            for k in range(n)
+        ])
+    else:
+        quat = np.tile(_quat(roll=roll, pitch=pitch, yaw=yaw), (n, 1))
     columns = {
         "k": np.arange(n),
         "t": t,
@@ -213,6 +223,59 @@ class TestStepResults(unittest.TestCase):
 
     def test_aggregate_empty(self):
         self.assertEqual(aggregate([])["n"], 0)
+
+
+class TestStraightness(unittest.TestCase):
+    def _walk(self, x, y=0.0, yaw=0.0):
+        n = len(np.atleast_1d(x))
+        return make_rec(n=n, x=x, y=y, yaw=yaw, cmd=(1.0, 0.0, 0.0))
+
+    def test_straight_line_has_no_deviation(self):
+        t = np.arange(400) * DT
+        rec = self._walk(1.0 * t)
+        result = straightness(rec, Window(0, 400))
+        self.assertEqual(result["status"], "ok")
+        self.assertAlmostEqual(result["cross_track_rms_m"], 0.0, places=9)
+        self.assertAlmostEqual(result["cross_track_final_m"], 0.0, places=9)
+        self.assertAlmostEqual(result["path_angle_deg"], 0.0, places=9)
+
+    def test_constant_lateral_offset_is_measured(self):
+        t = np.arange(400) * DT
+        x = 1.0 * t
+        y = 0.2 * (x - x[0]) / (x[-1] - x[0])
+        rec = self._walk(x, y=y)
+        result = straightness(rec, Window(0, 400), skip_s=0.0)
+        self.assertAlmostEqual(result["cross_track_final_m"], 0.2, places=6)
+        self.assertAlmostEqual(result["cross_track_rms_m"], 0.2 / np.sqrt(3.0), places=3)
+        distance = result["distance_m"]
+        self.assertAlmostEqual(result["drift_per_meter"], 0.2 / distance, places=6)
+
+    def test_per_step_sway_is_smoothed_away(self):
+        t = np.arange(400) * DT
+        sway = 0.05 * np.sin(2.0 * np.pi * 2.0 * t)  # 2 Hz，约一个步态周期
+        rec = self._walk(1.0 * t, y=sway)
+        result = straightness(rec, Window(0, 400), skip_s=0.0)
+        self.assertLess(result["cross_track_rms_m"], 0.02)
+        self.assertLess(result["cross_track_max_m"], 0.06)
+
+    def test_heading_turn_is_reported_separately(self):
+        t = np.arange(400) * DT
+        rec = self._walk(1.0 * t, yaw=0.05 * t)
+        result = straightness(rec, Window(0, 400))
+        self.assertGreater(result["heading_mean_deg"], 0.5)
+
+    def test_short_distance_is_insufficient(self):
+        t = np.arange(10) * DT
+        rec = self._walk(0.01 * t)
+        result = straightness(rec, Window(0, 10))
+        self.assertEqual(result["status"], "insufficient_data")
+        self.assertIsNone(result["cross_track_rms_m"])
+
+    def test_non_finite_position_raises(self):
+        x = np.zeros(400)
+        x[100] = np.nan
+        with self.assertRaises(ValueError):
+            straightness(self._walk(x), Window(0, 400))
 
 
 if __name__ == "__main__":

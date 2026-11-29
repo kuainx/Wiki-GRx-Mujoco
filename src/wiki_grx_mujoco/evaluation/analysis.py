@@ -161,6 +161,67 @@ def tracking(rec, windows, skip_s=STEADY_SKIP_S):
     }
 
 
+# ---------------------------------------------------------------- 直线偏差
+
+
+def _moving_average(values, window):
+    """边缘填充的滑动平均，长度不变；window<=1 原样返回。"""
+    if window <= 1 or values.size == 0:
+        return values.copy()
+    pad = window // 2
+    padded = np.pad(values, (pad, window - 1 - pad), mode="edge")
+    return np.convolve(padded, np.ones(window) / window, mode="valid")
+
+
+def straightness(rec, window, skip_s=STEADY_SKIP_S, smooth_s=0.5):
+    """直行段相对“起点位置 + 平均航向”参考直线的横向偏差。
+
+    轨迹直接取 qpos 世界坐标，按 smooth_s 平滑后再算，避免步频侧摆抬高 RMS。
+    参考航向取窗口开头 0.2 s 的 yaw 均值，避免单帧落在摆动峰值。
+    """
+    fields = ["cross_track_rms_m", "cross_track_max_m", "cross_track_final_m",
+              "drift_per_meter", "path_angle_deg", "heading_mean_deg",
+              "heading_std_deg", "distance_m", "n_steps"]
+    skip = _skip_steps(rec, skip_s, window)
+    rows = np.arange(window.start + skip, window.end)
+    if rows.size < 2:
+        return _insufficient("insufficient_data", fields)
+
+    position = np.asarray(rec.qpos[rows, 0:2], dtype=float)
+    if not np.all(np.isfinite(position)):
+        raise ValueError("straightness: qpos 含非有限值")
+    yaw = np.degrees(attitude_deg(rec.quat[rows])[2])
+
+    dt = control_dt(rec)
+    anchor_steps = max(1, int(round(0.2 / dt)))
+    heading = np.radians(float(np.mean(yaw[:anchor_steps])))
+    direction = np.array([np.cos(heading), np.sin(heading)])
+    relative = position - position[0]
+    forward = relative @ direction
+    lateral = relative @ np.array([-direction[1], direction[0]])
+
+    window_steps = max(1, int(round(smooth_s / dt)))
+    lateral_smooth = _moving_average(lateral, window_steps)
+    distance = float(forward[-1])
+    if distance < 0.5:
+        return _insufficient("insufficient_data", fields)
+
+    heading_error = np.degrees(_wrap_angle(np.radians(yaw - yaw[0])))
+    final = float(lateral[-1])
+    return {
+        "status": "ok",
+        "cross_track_rms_m": float(np.sqrt(np.mean(lateral_smooth ** 2))),
+        "cross_track_max_m": float(np.max(np.abs(lateral_smooth))),
+        "cross_track_final_m": final,
+        "drift_per_meter": abs(final) / distance,
+        "path_angle_deg": float(np.degrees(np.arctan2(final, distance))),
+        "heading_mean_deg": float(np.mean(heading_error)),
+        "heading_std_deg": float(np.std(heading_error)),
+        "distance_m": distance,
+        "n_steps": int(rows.size),
+    }
+
+
 # ---------------------------------------------------------------- 稳定性
 
 

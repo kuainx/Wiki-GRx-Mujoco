@@ -186,6 +186,22 @@ def _walk_section(walk: Mapping[str, Any]) -> list[str]:
         )
         lines.append("")
 
+    straight = walk.get("straight") or []
+    if straight:
+        lines += ["## 直线性", "",
+                  "只统计横向速度与转向指令均为零的直行段；误差相对“段起点 + 前 0.2 s 航向均值”这条直线。", ""]
+        rows = []
+        for row in straight:
+            label = f"vx={float(row['vx']):.1f} m/s"
+            rows += [
+                (f"{label} 横向偏差 RMS (m)", _stat(row.get("cross_track_rms_m"))),
+                (f"{label} 段末横向偏移 (m)", _stat(row.get("cross_track_final_m"))),
+                (f"{label} 每米横向漂移 (m/m)", _stat(row.get("drift_per_meter"))),
+                (f"{label} 路径偏角 (°)", _stat(row.get("path_angle_deg"))),
+            ]
+        lines += _table(rows, ("指标", "均值 ± 标准差（n 次试验）"))
+        lines.append("")
+
     lines += ["## 能耗", ""]
     lines += _table(
         [

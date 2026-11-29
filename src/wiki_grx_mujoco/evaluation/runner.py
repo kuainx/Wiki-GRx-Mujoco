@@ -163,6 +163,11 @@ def run_walk(robot_cfg, policy_module, spec: WalkSpec, trial: int, seed: int,
     warm_vx, first_vx = _mean_vx(rec, tail), _mean_vx(rec, ranges[response])
     if warm_vx is not None and first_vx is not None:
         tracking["response_delta_vx"] = first_vx - warm_vx
+    straight = [
+        {"segment": index, "vx": stride[1], **analysis.straightness(rec, window)}
+        for index, (stride, window) in enumerate(zip(strides(spec), ranges))
+        if stride[2] == 0.0 and stride[3] == 0.0
+    ]
     return rec, {
         "valid": fall is None,
         "fall": fall,
@@ -170,6 +175,7 @@ def run_walk(robot_cfg, policy_module, spec: WalkSpec, trial: int, seed: int,
         "stability": analysis.stability(rec, ranges),
         "gait": analysis.gait(rec, spec.target_gait_period_s),
         "economy": analysis.economy(rec, ranges),
+        "straight": straight,
     }
 
 
@@ -326,6 +332,7 @@ def aggregate_walk(runs: list[dict]) -> dict:
             "stability": {"status": "invalid"},
             "gait": {"status": "invalid"},
             "economy": {"status": "invalid"},
+            "straight": [],
         }
     valid = with_metrics
 
@@ -369,6 +376,19 @@ def aggregate_walk(runs: list[dict]) -> dict:
         economy[key] = _aggregate_valid([run["economy"][key] for run in valid])
     economy["status"] = "ok"
 
+    by_segment: dict[int, list[dict]] = {}
+    for run in valid:
+        for entry in run.get("straight", []):
+            if entry["status"] == "ok":
+                by_segment.setdefault(entry["segment"], []).append(entry)
+    straight = []
+    for segment, entries in sorted(by_segment.items()):
+        row = {"segment": segment, "vx": entries[0]["vx"], "n": len(entries), "status": "ok"}
+        for key in ("cross_track_rms_m", "cross_track_final_m", "drift_per_meter",
+                    "path_angle_deg", "heading_mean_deg", "distance_m"):
+            row[key] = _aggregate_valid([entry[key] for entry in entries])
+        straight.append(row)
+
     return {
         "status": "ok",
         "n": len(valid),
@@ -377,6 +397,7 @@ def aggregate_walk(runs: list[dict]) -> dict:
         "stability": stability,
         "gait": gait,
         "economy": economy,
+        "straight": straight,
     }
 
 
