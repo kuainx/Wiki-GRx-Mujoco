@@ -1,11 +1,32 @@
 from collections import deque
+from dataclasses import dataclass
 
 import mujoco
 import numpy
 
+ACTION_HISTORY_LEN = 64
+"""延迟队列的最大长度（控制步）。超出即拒绝，避免静默截断。"""
+
 GRAVITY_VEC = (0.0, 0.0, -1.0)
 FOOT_GEOM_PREFIXES = ("l_foot_sole", "r_foot_sole")
-ACTION_HISTORY_LEN = 64
+
+
+@dataclass(frozen=True)
+class StepSample:
+    """一个控制步结束后的环境快照；数组均为 copy，调用方可安全持有。"""
+
+    k: int
+    t: float
+    qpos: numpy.ndarray
+    qvel: numpy.ndarray
+    ctrl: numpy.ndarray
+    tau: numpy.ndarray
+    action: numpy.ndarray
+    cmd: numpy.ndarray
+    quat_wxyz: numpy.ndarray
+    foot_force: numpy.ndarray
+    foot_contact: numpy.ndarray
+    floor_nonfoot_contact: bool
 
 
 def _quat_rotate_inverse(q, v):
@@ -45,8 +66,8 @@ class N1Env:
         self._cmd = (cfg.command.lin_vel_x,
                      cfg.command.lin_vel_y,
                      cfg.command.ang_vel_yaw)
+        self._push_substeps_left = 0
         self._action_history = deque(maxlen=ACTION_HISTORY_LEN)
-        self._push_until = None
 
         mj_joint_names = [self.model.jnt(i).name
                           for i in range(self.model.njnt)]
@@ -113,8 +134,8 @@ class N1Env:
         self.target_q = numpy.zeros(self.cfg.env.num_dofs, dtype=numpy.double)
         self.quat[:] = self.data.sensor("orientation").data
         self._step_count = 0
+        self.clear_push()
         self._action_history.clear()
-        self._clear_push()
 
     def set_command(self, vx, vy, wz):
         self._cmd = (vx, vy, wz)
@@ -167,30 +188,39 @@ class N1Env:
 
         return False
 
-    def apply_push(self, force_xyz, duration_s=None):
-        """对 base body 施加外推力（世界系，N）。
+    def push_for(self, force_xyz, n_steps: int):
+        """对 base body 施加世界系外力，持续 n_steps 个控制步（按物理子步倒数）。
 
-        duration_s=None 表示持续到手动清零；否则从当前仿真时间起自动清零。
-        force_xyz=None 等价于清零。
+        时刻与时长都是整数步，不比较浮点 data.time。
         """
-        if force_xyz is None:
-            self._clear_push()
-            self._push_until = None
-            return
-
         force = numpy.asarray(force_xyz, dtype=numpy.double)
         if force.shape != (3,) or not numpy.all(numpy.isfinite(force)):
             raise ValueError("force_xyz must be a finite 3-vector")
+        if n_steps <= 0:
+            raise ValueError("n_steps must be positive")
 
         self.data.xfrc_applied[self.base_body_id(), :3] = force
-        if duration_s is None:
-            self._push_until = None
-        else:
-            self._push_until = float(self.data.time) + float(duration_s)
+        self._push_substeps_left = int(n_steps) * int(self.cfg.sim.decimation)
 
-    def _clear_push(self):
-        self.data.xfrc_applied[:, :] = 0.0
-        self._push_until = None
+    def clear_push(self):
+        self.data.xfrc_applied[self.base_body_id(), :3] = 0.0
+        self._push_substeps_left = 0
+
+    def apply_push(self, force_xyz, duration_s=None, n_steps=None):
+        """shortcut: 旧接口（时长按秒），P3 迁移调用方后删除；新代码用 push_for。"""
+        if force_xyz is None:
+            self.clear_push()
+            return
+        if n_steps is None:
+            if duration_s is None:
+                n_steps = 1
+            else:
+                control_dt = self.cfg.sim.dt * self.cfg.sim.decimation
+                n_steps = max(1, round(float(duration_s) / control_dt))
+        self.push_for(force_xyz, int(n_steps))
+
+    def remaining_push_steps(self) -> int:
+        return self._push_substeps_left // int(self.cfg.sim.decimation)
 
     def observe(self) -> numpy.ndarray:
         cfg = self.cfg
@@ -250,30 +280,24 @@ class N1Env:
 
         return self.policy_input.copy()
 
-    def step(self, action: numpy.ndarray, delay_steps: int = 0):
-        if delay_steps < 0:
-            raise ValueError("delay_steps must be non-negative")
-        if delay_steps >= ACTION_HISTORY_LEN:
-            raise ValueError(
-                f"delay_steps must be < {ACTION_HISTORY_LEN}, "
-                "otherwise the delay queue silently truncates"
-            )
-
+    def step(self, action: numpy.ndarray, delay_steps: int = 0) -> StepSample:
+        """推进一个控制步；action 为策略原始输出（未乘 action_scale）。"""
         cfg = self.cfg
+
+        if delay_steps:
+            # shortcut: 旧接口兼容，延迟将迁往 PolicyAdapter（P3 删除）。
+            if not 0 <= delay_steps < ACTION_HISTORY_LEN:
+                raise ValueError(
+                    f"delay_steps must be in [0, {ACTION_HISTORY_LEN})")
+            self._action_history.append(numpy.asarray(action, dtype=numpy.double))
+            index = min(delay_steps, len(self._action_history) - 1)
+            action = self._action_history[-1 - index]
 
         actions = numpy.clip(action,
                              cfg.normalization.clip_actions_min,
                              cfg.normalization.clip_actions_max)
-        self._action_history.append(actions.copy())
-
-        # reset 后立即调用时历史里只有当前这一步，没有可用的旧动作。
-        if len(self._action_history) > delay_steps:
-            issued = self._action_history[-(delay_steps + 1)]
-        else:
-            issued = self._action_history[0]
-
-        self.raw_action[:] = issued
-        self.applied_action[:] = issued * self.action_scales
+        self.raw_action[:] = actions
+        self.applied_action[:] = actions * self.action_scales
 
         action_scaled = self.applied_action
 
@@ -284,10 +308,11 @@ class N1Env:
 
         self.target_q = actions_expanded + self.q_dof_default
 
-        for _ in range(cfg.sim.decimation):
-            if self._push_until is not None and self.data.time >= self._push_until:
-                self._clear_push()
+        # 记录每个物理子步的真实执行力矩，取均值作为该控制步的力矩。
+        substep_tau = numpy.zeros((cfg.sim.decimation, cfg.env.num_dofs),
+                                  dtype=numpy.double)
 
+        for substep in range(cfg.sim.decimation):
             q_dof = self.data.qpos[7:].astype(numpy.double)
             dq_dof = self.data.qvel[6:].astype(numpy.double)
 
@@ -297,9 +322,30 @@ class N1Env:
                              -cfg.robot.tau_limit,
                              +cfg.robot.tau_limit)
 
-            self.tau[:] = tau
             self.data.ctrl = tau
             mujoco.mj_step(self.model, self.data)
+            substep_tau[substep] = self.data.actuator_force
 
+            if self._push_substeps_left > 0:
+                self._push_substeps_left -= 1
+                if self._push_substeps_left == 0:
+                    self.clear_push()
+
+        self.tau[:] = substep_tau.mean(axis=0)
         self.quat[:] = self.data.sensor("orientation").data
         self._step_count += 1
+
+        return StepSample(
+            k=self._step_count - 1,
+            t=float(self.data.time),
+            qpos=self.data.qpos.copy(),
+            qvel=self.data.qvel.copy(),
+            ctrl=self.data.ctrl.copy(),
+            tau=self.tau.copy(),
+            action=self.raw_action.copy(),
+            cmd=numpy.asarray(self._cmd, dtype=numpy.double),
+            quat_wxyz=self.quat.copy(),
+            foot_force=self.foot_force(),
+            foot_contact=self.foot_contact(threshold_n=5.0),
+            floor_nonfoot_contact=self.floor_nonfoot_contact(),
+        )
