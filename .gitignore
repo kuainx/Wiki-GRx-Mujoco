@@ -41,3 +41,7 @@
 
 # mujoco runtime warning log
 MUJOCO_LOG.TXT
+
+# agent working dirs
+.superpowers/
+.tmp/
