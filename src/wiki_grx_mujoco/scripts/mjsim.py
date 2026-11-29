@@ -1,9 +1,10 @@
-import os
-import torch
 import argparse
-import tqdm
+import os
+
 import mujoco
 import mujoco.viewer
+import torch
+import tqdm
 
 from wiki_grx_mujoco.config.n1_config_walk_refine import N1Config
 from wiki_grx_mujoco.env import N1Env

@@ -1,6 +1,5 @@
-import numpy
-
 import mujoco
+import numpy
 
 GRAVITY_VEC = (0.0, 0.0, -1.0)
 
