@@ -1,0 +1,17 @@
+"""共享阈值、默认场景参数与阶梯取值（数值照评估计划 Step 1 Interfaces）。"""
+
+FALL_ROLL_PITCH_DEG = 30.0
+FALL_Z_M = 0.35
+FALL_PERSIST_S = 0.2
+FALL_Z_PERSIST_S = 0.1
+RECOVER_DEG = 5.0
+RECOVER_PERSIST_S = 0.5
+STEADY_SKIP_S = 2.0
+FOOT_CONTACT_N = 5.0
+TARGET_GAIT_PERIOD_S = 0.9
+LATENCY_VX_MAE_MAX = 0.15
+PUSH_FORCES_N = tuple(range(20, 201, 20))
+PUSH_DIRECTIONS = ("+x", "-x", "+y")
+PAYLOAD_KG = tuple(range(1, 11))
+LATENCY_STEPS = (1, 2, 3, 4, 5, 6, 8, 10)
+CONTROL_HZ = 50
