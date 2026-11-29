@@ -264,6 +264,20 @@ class TestStraightness(unittest.TestCase):
         result = straightness(rec, Window(0, 400))
         self.assertGreater(result["heading_mean_deg"], 0.5)
 
+    def test_offset_heading_keeps_forward_distance(self):
+        # 参考航向用角度换算：若把已经转成度的 yaw 再转一次，方向会错到反向。
+        heading = np.radians(30.0)
+        t = np.arange(400) * DT
+        distance = 1.0 * t[-1]
+        rec = self._walk(distance * np.cos(heading) * t / t[-1],
+                         y=distance * np.sin(heading) * t / t[-1],
+                         yaw=np.full(400, heading))
+        result = straightness(rec, Window(0, 400), skip_s=0.0)
+        self.assertEqual(result["status"], "ok")
+        self.assertAlmostEqual(result["distance_m"], distance, places=6)
+        self.assertAlmostEqual(result["cross_track_final_m"], 0.0, places=6)
+        self.assertAlmostEqual(result["path_angle_deg"], 0.0, places=6)
+
     def test_short_distance_is_insufficient(self):
         t = np.arange(10) * DT
         rec = self._walk(0.01 * t)

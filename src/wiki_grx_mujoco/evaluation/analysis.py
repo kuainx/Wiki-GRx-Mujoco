@@ -190,7 +190,7 @@ def straightness(rec, window, skip_s=STEADY_SKIP_S, smooth_s=0.5):
     position = np.asarray(rec.qpos[rows, 0:2], dtype=float)
     if not np.all(np.isfinite(position)):
         raise ValueError("straightness: qpos 含非有限值")
-    yaw = np.degrees(attitude_deg(rec.quat[rows])[2])
+    yaw = attitude_deg(rec.quat[rows])[2]  # attitude_deg 已返回角度
 
     dt = control_dt(rec)
     anchor_steps = max(1, int(round(0.2 / dt)))
