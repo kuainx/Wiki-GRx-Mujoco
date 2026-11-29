@@ -3,10 +3,13 @@
 import numpy as np
 
 from .constants import (
+    CONTROL_HZ,
     FALL_PERSIST_S,
     FALL_ROLL_PITCH_DEG,
     FALL_Z_M,
     FALL_Z_PERSIST_S,
+    RECOVER_DEG,
+    RECOVER_PERSIST_S,
     STEADY_SKIP_S,
 )
 
@@ -297,3 +300,76 @@ def detect_fall(rec):
     )
     times = [value for value in candidates if value is not None]
     return min(times) if times else None
+
+
+# ---------------------------------------------------------------- 抗干扰
+
+
+def robustness(rec, pulse_window, fall_time=None):
+    """脉冲窗口内最大姿态偏移，以及脉冲结束到恢复稳定的时长。
+
+    恢复口径：|roll|,|pitch| <= RECOVER_DEG 连续 RECOVER_PERSIST_S；时间从脉冲
+    结束时刻算起（设计 §5.2）。跌倒之后的姿态不再算作“恢复”。
+    """
+    t = np.asarray(rec.t, dtype=float)
+    roll, pitch, _, _ = _attitude_rad(rec.quat)
+    roll_deg = np.abs(np.degrees(roll))
+    pitch_deg = np.abs(np.degrees(pitch))
+
+    start, end = float(pulse_window[0]), float(pulse_window[1])
+    in_pulse = (t >= start) & (t < end)
+    if not in_pulse.any():
+        return {"status": "insufficient_data", "peak_roll_deg": None,
+                "peak_pitch_deg": None, "recovery_s": None}
+
+    after = t >= end
+    if fall_time is not None:
+        after &= t < float(fall_time)
+    settled = (roll_deg <= RECOVER_DEG) & (pitch_deg <= RECOVER_DEG) & after
+    recovered_at = _first_sustained_time(settled, t, RECOVER_PERSIST_S)
+
+    return {
+        "status": "ok" if recovered_at is not None else "unrecovered",
+        "peak_roll_deg": float(roll_deg[in_pulse].max()),
+        "peak_pitch_deg": float(pitch_deg[in_pulse].max()),
+        "recovery_s": None if recovered_at is None else recovered_at - end,
+    }
+
+
+# ---------------------------------------------------------------- 阶梯结果
+
+
+def payload_result(levels):
+    """配重阶梯（升序）的单次试验结论：最大通过配重与该级姿态统计。
+
+    worst_pass_kg 在单次试验内等于 max_pass_kg；跨试验的最差 trial 由
+    runner 取 min（见设计 §5.1）。
+    """
+    levels = list(levels)
+    passed = [level for level in levels if level.get("valid")]
+    max_pass = max((level["kg"] for level in passed), default=None)
+    best = max(passed, key=lambda level: level["kg"]) if passed else None
+    return {
+        "max_pass_kg": max_pass,
+        "worst_pass_kg": max_pass,
+        "capped": bool(levels) and all(level.get("valid") for level in levels),
+        "stability_at_max": None if best is None else {
+            "kg": best["kg"],
+            "roll_deg": best.get("roll_deg"),
+            "pitch_deg": best.get("pitch_deg"),
+        },
+    }
+
+
+def latency_result(levels):
+    """延迟阶梯（升序控制步）的单次试验结论；时间按 50 Hz 控制步换算成 ms。"""
+    levels = list(levels)
+    passed = [level for level in levels if level.get("valid")]
+    max_pass_steps = max((level["steps"] for level in passed), default=None)
+    return {
+        "max_pass_steps": max_pass_steps,
+        "max_pass_ms": None if max_pass_steps is None
+        else max_pass_steps * 1000.0 / CONTROL_HZ,
+        "worst_pass_steps": max_pass_steps,
+        "capped": bool(levels) and all(level.get("valid") for level in levels),
+    }
